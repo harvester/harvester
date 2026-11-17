@@ -4,7 +4,7 @@ dependencies:
   version: 0.8.0
 - name: kubevirt
   repository: file://dependency_charts/kubevirt
-  version: 0.1.1
+  version: 0.1.2
 - name: cdi
   repository: file://dependency_charts/cdi
   version: 0.4.2
@@ -35,5 +35,5 @@ dependencies:
 - name: harvester-node-manager
   repository: https://charts.harvesterhci.io
   version: 1.11.0-dev.0
-digest: sha256:9ef41b3db7b99160bf9585f7bb4e56d5c8c2936fb68f6d03664f2759e621d7ed
-generated: "2026-11-27T09:11:29.615713977+08:00"
+digest: sha256:bdeee1edb0c817baa425570e135f6ab263cf086feef672bca1d7d885b3222f12
+generated: "2026-12-03T10:02:06.440389-05:00"
