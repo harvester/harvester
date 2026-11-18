@@ -16,6 +16,7 @@ import (
 	"github.com/rancher/dynamiclistener/server"
 	"github.com/rancher/lasso/pkg/controller"
 	"github.com/rancher/steve/pkg/accesscontrol"
+	"github.com/rancher/steve/pkg/aggregation"
 	steveauth "github.com/rancher/steve/pkg/auth"
 	steveserver "github.com/rancher/steve/pkg/server"
 	"github.com/rancher/wrangler/v3/pkg/generic"
@@ -182,6 +183,8 @@ func (s *HarvesterServer) ListenAndServe(listenerCfg *dynamiclistener.Config, op
 		listenOpts.TLSListenerConfig = *listenerCfg
 	}
 
+	s.steve.StartAggregation(s.Context)
+	s.startAggregation(opts)
 	if err := server.ListenAndServe(s.Context, opts.HTTPSListenPort, opts.HTTPListenPort, s.Handler, listenOpts); err != nil {
 		return err
 	}
@@ -230,16 +233,17 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 		return err
 	}
 
-	router, err := NewRouter(scaled, s.RESTConfig, options)
+	router, err := NewRouter(s.Context, scaled, s.RESTConfig, options)
 	if err != nil {
 		return err
 	}
 
 	s.steve, err = steveserver.New(s.Context, s.RESTConfig, &steveserver.Options{
-		Controllers:     s.controllers,
-		AuthMiddleware:  steveauth.ExistingContext,
-		Router:          router.Routes,
-		AccessSetLookup: s.ASL,
+		Controllers:                s.controllers,
+		AuthMiddleware:             steveauth.ExistingContext,
+		Router:                     router.Routes,
+		AccessSetLookup:            s.ASL,
+		AggregationSecretNamespace: "cattle-system",
 	})
 	if err != nil {
 		return err
@@ -249,6 +253,11 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 	s.steve.APIServer.Parser = dynamicURLBuilderParse
 	apiroot.Register(s.steve.BaseSchemas, []string{"v1", "v1/harvester"}, "proxy:/apis")
 
+	// currently this is needed to ensure local access works
+	// in future we can change this to steveauth.Impersonation
+	// the steveauth.Middleware check is called after our call to VerifyToken
+	// VerifyToken will need to set Impersonation info in the request
+	// to ensure the validation chain works, or we can just remove the Middleware check
 	authMiddleware := steveauth.ToMiddleware(steveauth.AuthenticatorFunc(steveauth.AlwaysAdmin))
 	s.Handler = authMiddleware(s.steve)
 
@@ -302,4 +311,12 @@ func dynamicURLBuilderParse(apiOp *types.APIRequest, urlParser parse.URLParser) 
 		}
 	}
 	return parse.Parse(apiOp, urlParser)
+}
+
+func (s *HarvesterServer) startAggregation(options config.Options) {
+	aggregation.Watch(s.Context,
+		s.Scaled().Management.CoreFactory.Core().V1().Secret(),
+		options.Namespace,
+		data.AggregationSecretName,
+		s.steve)
 }

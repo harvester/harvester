@@ -32,5 +32,11 @@ func Init(ctx context.Context, mgmtCtx *config.Management, options config.Option
 	if err := createSecrets(mgmtCtx); err != nil {
 		return err
 	}
+
+	// setup admin user and default password for login
+	if err := SetupAdminUser(mgmtCtx); err != nil {
+		return err
+	}
+
 	return addNodeCPUModelConfigMap(mgmtCtx)
 }

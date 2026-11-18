@@ -247,6 +247,11 @@ const (
 
 	HarvesterInstallCordonedLabel               = prefix + "/install-cordoned"
 	HarvesterInstallCordonedProcessedAnnotation = prefix + "/install-cordoned-processed"
+	DefaultTokenTTL                             = "57600000" // time in milliseconds, equals 16 hours
+	BootstrapUserLabelKey                       = "authz.management.cattle.io/bootstrapping"
+	BootstrapUserLabelValue                     = "admin-user"
+	DefaultAdminUser                            = "admin"
+	MinPasswordLength                           = 12
 )
 
 var (
