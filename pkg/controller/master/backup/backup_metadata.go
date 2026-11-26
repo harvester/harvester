@@ -420,7 +420,14 @@ func (h *MetadataHandler) createVMBackupIfNotExist(backupMetadata VirtualMachine
 		if volumeBackup.PersistentVolumeClaim.Spec.StorageClassName == nil {
 			continue
 		}
-		if _, err := h.storageClassCache.Get(*volumeBackup.PersistentVolumeClaim.Spec.StorageClassName); err != nil {
+		// Use the recorded StorageClass, or the VM image's StorageClass on this
+		// cluster when the recorded one only exists under an older naming scheme.
+		if _, err := util.ResolveBackupPVCStorageClass(
+			h.storageClassCache,
+			h.vmImageCache,
+			volumeBackup.PersistentVolumeClaim.ObjectMeta.Annotations,
+			*volumeBackup.PersistentVolumeClaim.Spec.StorageClassName,
+		); err != nil {
 			logrus.WithError(err).WithFields(logrus.Fields{
 				"namespace":     backupMetadata.Namespace,
 				"name":          backupMetadata.Name,
@@ -502,7 +509,12 @@ func (h *MetadataHandler) checkDependentStorageClassExist(backupMetadata *Virtua
 		if vb.PersistentVolumeClaim.Spec.StorageClassName == nil {
 			continue
 		}
-		if sc, err := h.storageClassCache.Get(*vb.PersistentVolumeClaim.Spec.StorageClassName); err != nil {
+		if sc, err := util.ResolveBackupPVCStorageClass(
+			h.storageClassCache,
+			h.vmImageCache,
+			vb.PersistentVolumeClaim.ObjectMeta.Annotations,
+			*vb.PersistentVolumeClaim.Spec.StorageClassName,
+		); err != nil {
 			logrus.WithError(err).WithFields(logrus.Fields{
 				"namespace":     backupMetadata.Namespace,
 				"name":          backupMetadata.Name,
@@ -773,7 +785,15 @@ func (h *MetadataHandler) checkVolumeSC(
 		return "", nil
 	}
 
-	if err := checkStorageClass(h.storageClassCache, *scName); err == nil {
+	// Use the recorded StorageClass, or the VM image's StorageClass on this
+	// cluster when the recorded one only exists under an older naming scheme.
+	sc, err := util.ResolveBackupPVCStorageClass(
+		h.storageClassCache,
+		h.vmImageCache,
+		h.vmbo.GetVolBackupPVCAnnotations(vb),
+		*scName,
+	)
+	if err == nil && sc.DeletionTimestamp == nil {
 		return "", nil
 	}
 
