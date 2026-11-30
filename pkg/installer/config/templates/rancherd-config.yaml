@@ -24,6 +24,7 @@ extraConfig:
   - rke2-snapshot-controller
   - rke2-snapshot-controller-crd
   - rke2-snapshot-validation-webhook
+  - rke2-security-responder
 {{- if and .PrimeBuild .SystemDefaultRegistry }}
   system-default-registry: {{ .SystemDefaultRegistry }}
 {{- end }}
