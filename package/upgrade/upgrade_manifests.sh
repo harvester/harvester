@@ -871,7 +871,17 @@ upgrade_rancher() {
     yq -e e 'del(.rancherImageTag)' values.yaml -i
 
     yq -e e '.image.pullPolicy = "IfNotPresent"' values.yaml -i
-    yq -e e '.image.repository = "rancher/rancher"' values.yaml -i
+  fi
+
+  # Since Rancher v2.16.0, the chart runs the rancher/rancher-server image.
+  # The values of an existing release still carry rancher/rancher. Any other
+  # repository is kept.
+  local rancher_image_repository
+  rancher_image_repository=$(yq e '.image.repository // ""' values.yaml)
+  if [[ -z "$rancher_image_repository" || "$rancher_image_repository" == "rancher/rancher" ]]; then
+    yq -e e '.image.repository = "rancher/rancher-server"' values.yaml -i
+  else
+    echo "Keep the Rancher image repository $rancher_image_repository"
   fi
 
   REPO_RANCHER_VERSION=$REPO_RANCHER_VERSION yq -e e '.image.tag = strenv(REPO_RANCHER_VERSION)' values.yaml -i
