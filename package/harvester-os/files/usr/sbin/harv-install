@@ -550,6 +550,14 @@ save_nm_state()
     local nm_conn="${TARGET}/usr/local/.state/etc-NetworkManager.bind/system-connections"
     mkdir -p ${nm_conn}
     cp -a /etc/NetworkManager/system-connections/* ${nm_conn}
+
+    # Save the drop-in that leaves non-management NICs unmanaged. Copy only this
+    # file: the live conf.d also holds files that come from the OS image.
+    local nm_unmanaged=/etc/NetworkManager/conf.d/00-harvester-unmanaged-nics.conf
+    if [ -f "$nm_unmanaged" ]; then
+        mkdir -p ${TARGET}/usr/local/.state/etc-NetworkManager.bind/conf.d
+        cp -a "$nm_unmanaged" ${TARGET}/usr/local/.state/etc-NetworkManager.bind/conf.d/
+    fi
 }
 
 do_data_disk_format()

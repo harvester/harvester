@@ -32,6 +32,9 @@ const (
 	SSHPasswordConfigFile   = "99-disable-password-auth.conf"
 )
 
+// NMUnmanagedNICsConf is read first in conf.d, so that [device-*] sections in later files override it.
+const NMUnmanagedNICsConf = "00-harvester-unmanaged-nics.conf"
+
 const (
 	cosLoginUser         = "rancher"
 	ntpdService          = "systemd-timesyncd"
@@ -627,6 +630,10 @@ func UpdateManagementInterfaceConfig(mgmtInterface Network, dnsNameServers []str
 		return err
 	}
 
+	if err := updateUnmanagedNICs(&mgmtInterface, filepath.Join(filepath.Dir(filepath.Clean(configPath)), "conf.d")); err != nil {
+		return err
+	}
+
 	if applyConfig && !testing.Testing() {
 		// We need to turn networking off first, in order to bring down any
 		// existing interfaces, before reloading the updated connections.
@@ -711,6 +718,31 @@ func updateBond(name string, network *Network, configPath string) error {
 	}
 
 	return nil
+}
+
+// updateUnmanagedNICs writes a NetworkManager drop-in that leaves every Ethernet NIC
+// except the management NICs unmanaged, so cluster networks and Kube-OVN can use them.
+// NetworkManager reads [device] managed= only when a device appears, so the file has
+// no effect on a running system, such as the live installer, and applies from the next boot.
+func updateUnmanagedNICs(mgmtNetwork *Network, confDir string) error {
+	path := filepath.Join(confDir, NMUnmanagedNICsConf)
+	for _, iface := range mgmtNetwork.Interfaces {
+		if iface.Name == "" {
+			// A NIC without a name cannot be excepted: leave every NIC managed.
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			return nil
+		}
+	}
+	conf, err := render("nm-unmanaged-nics.conf", mgmtNetwork)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(confDir, 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(conf), 0644)
 }
 
 func updateBridge(name string, mgmtNetwork *Network, dnsNameServers []string, configPath string, ipv6Enabled bool) error {

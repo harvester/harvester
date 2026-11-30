@@ -653,6 +653,89 @@ generate_networkmanager_config() {
   fi
 }
 
+# Nodes installed before the installer wrote 00-harvester-unmanaged-nics.conf get it here,
+# after the OS upgrade. NetworkManager reads [device] managed= only when a device appears,
+# so the file applies at the reboot that ends the upgrade. It keeps managed the mgmt-bo
+# slaves and every NIC that a stored connection profile names, so their configuration
+# keeps working.
+generate_networkmanager_unmanaged_nics() {
+  local conf_file="${HOST_DIR}/usr/local/.state/etc-NetworkManager.bind/conf.d/00-harvester-unmanaged-nics.conf"
+  local slaves nics spec except=""
+
+  # Written by the installer, or replaced by the admin to turn it off: keep it.
+  if [ -e "$conf_file" ]; then
+    echo "skipping NetworkManager unmanaged NICs config ($conf_file already exists)"
+    return
+  fi
+
+  slaves=$(cat ${HOST_DIR}/sys/class/net/mgmt-bo/bonding/slaves 2>/dev/null) || true
+  if [ -z "$slaves" ]; then
+    echo "unable to read the mgmt-bo slaves, NetworkManager keeps managing all NICs"
+    return
+  fi
+
+  if ! nics=$(list_networkmanager_profile_nics); then
+    echo "NetworkManager keeps managing all NICs"
+    return
+  fi
+
+  for spec in $( (printf 'interface-name:%s\n' $slaves; echo "$nics") | sort -u); do
+    except="${except},except:${spec}"
+  done
+
+  echo "generating $conf_file"
+  mkdir -p "$(dirname "$conf_file")"
+  cat > "$conf_file" << EOF
+# Written by Harvester upgrade. NetworkManager manages only the management NICs and the
+# NICs that had a connection profile; other Ethernet NICs stay unmanaged, free for
+# cluster networks and Kube-OVN.
+# To let NetworkManager manage another NIC, append ",except:interface-name:<nic>"
+# to match-device and reboot, or run "nmcli device set <nic> managed yes" for now.
+# To turn this off, replace this file with a comment line and reboot. Do not delete it.
+[device-harvester-unmanaged-nics]
+match-device=type:ethernet${except}
+managed=0
+EOF
+}
+
+# Prints the NICs that stored NetworkManager connection profiles name, as match-device specs.
+# Asks NetworkManager, which reads more file names and keyfile forms than a parser here would.
+# Fails if NetworkManager cannot tell, or if a profile could use an Ethernet NIC without naming it.
+list_networkmanager_profile_nics() {
+  local profiles uuid type file nic mac
+  profiles=$(chroot $HOST_DIR nmcli -g UUID,TYPE,FILENAME connection show) || return 1
+  while IFS=: read -r uuid type file; do
+    [ -n "$uuid" ] || continue
+    case "$file" in
+      # Generated for devices that NetworkManager does not configure, and gone after the reboot.
+      /run/*) continue ;;
+    esac
+    case "$type" in
+      802-3-ethernet)
+        nic=$(chroot $HOST_DIR nmcli -g connection.interface-name connection show "$uuid") || return 1
+        mac=$(chroot $HOST_DIR nmcli -g 802-3-ethernet.mac-address connection show "$uuid") || return 1
+        if [ -z "$nic$mac" ]; then
+          echo "the profile in $file does not name its NIC" >&2
+          return 1
+        fi
+        [ -z "$nic" ] || echo "interface-name:$nic"
+        # nmcli escapes the colons in a MAC address.
+        [ -z "$mac" ] || echo "mac:${mac//\\/}"
+        ;;
+      vlan)
+        nic=$(chroot $HOST_DIR nmcli -g vlan.parent connection show "$uuid") || return 1
+        # The parent of vlan-mgmt is mgmt-br, which is not an Ethernet NIC.
+        [ -z "$nic" ] || [ "$nic" = mgmt-br ] || echo "interface-name:$nic"
+        ;;
+      bond|bridge|loopback) ;;
+      *)
+        echo "the profile in $file has type $type, which this step does not handle" >&2
+        return 1
+        ;;
+    esac
+  done <<< "$profiles"
+}
+
 generate_hostname_persistance() {
    if [ -z "$UPGRADE_PREVIOUS_VERSION" ]; then
     detect_upgrade
@@ -869,6 +952,8 @@ EOF
   #   https://github.com/harvester/harvester/issues/9802
   #   https://github.com/harvester/harvester/issues/9815
   set_nic_names_by_mac_address
+
+  generate_networkmanager_unmanaged_nics
 
   # Ensure upgraded systems pick up the change in
   # https://github.com/harvester/harvester/pull/11758

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -21,8 +22,9 @@ func TestMain(m *testing.M) {
 	}
 	defer os.RemoveAll(dir)
 
-	// So UpdateManagementInterfaceConfig will work
-	NMConnectionPath = dir
+	// So UpdateManagementInterfaceConfig will work. A subdirectory keeps its
+	// sibling conf.d directory inside the temporary directory too.
+	NMConnectionPath = filepath.Join(dir, "system-connections")
 
 	m.Run()
 }
@@ -134,7 +136,9 @@ func TestConvertToCos_VerifyNetworkCreateMode(t *testing.T) {
 	assert.False(t, fileExists(fmt.Sprintf("%s/%s", NMConnectionPath, "vlan-mgmt.nmconnection")))
 	assert.True(t, fileExists(fmt.Sprintf("%s/%s", NMConnectionPath, "bond-slave-ens0.nmconnection")))
 	assert.True(t, fileExists(fmt.Sprintf("%s/%s", NMConnectionPath, "bond-slave-ens3.nmconnection")))
-
+	unmanaged, err := os.ReadFile(filepath.Join(filepath.Dir(NMConnectionPath), "conf.d", NMUnmanagedNICsConf))
+	assert.NoError(t, err)
+	assert.Contains(t, string(unmanaged), "[device-harvester-unmanaged-nics]\nmatch-device=type:ethernet,except:interface-name:ens0,except:interface-name:ens3\nmanaged=0\n")
 }
 
 func TestConvertToCos_VerifyNetworkCreateModeVlan(t *testing.T) {
@@ -160,6 +164,37 @@ func TestConvertToCos_VerifyNetworkInstallMode(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, fileExists(fmt.Sprintf("%s/%s", NMConnectionPath, "bond-slave-ens0.nmconnection")))
 	assert.True(t, fileExists(fmt.Sprintf("%s/%s", NMConnectionPath, "bond-slave-ens3.nmconnection")))
+}
+
+func TestUpdateManagementInterfaceConfig_UnmanagedNICs(t *testing.T) {
+	connPath := filepath.Join(t.TempDir(), "system-connections")
+	confPath := filepath.Join(filepath.Dir(connPath), "conf.d", NMUnmanagedNICsConf)
+	update := func(ifaces ...NetworkInterface) {
+		t.Helper()
+		assert.NoError(t, UpdateManagementInterfaceConfig(Network{Interfaces: ifaces, Method: NetworkMethodDHCP}, nil, connPath, false, false))
+	}
+
+	update(NetworkInterface{Name: "ens3"}, NetworkInterface{Name: "ens4"})
+	conf, err := os.ReadFile(confPath)
+	assert.NoError(t, err)
+	assert.Contains(t, string(conf), "[device-harvester-unmanaged-nics]\nmatch-device=type:ethernet,except:interface-name:ens3,except:interface-name:ens4\nmanaged=0\n")
+
+	// A new selection rewrites the file
+	update(NetworkInterface{Name: "ens5"})
+	conf, err = os.ReadFile(confPath)
+	assert.NoError(t, err)
+	assert.Contains(t, string(conf), "match-device=type:ethernet,except:interface-name:ens5\n")
+	assert.NotContains(t, string(conf), "ens3")
+
+	// A trailing slash on the connection path does not move the file
+	assert.NoError(t, UpdateManagementInterfaceConfig(Network{Interfaces: []NetworkInterface{{Name: "ens6"}}, Method: NetworkMethodDHCP}, nil, connPath+"/", false, false))
+	conf, err = os.ReadFile(confPath)
+	assert.NoError(t, err)
+	assert.Contains(t, string(conf), "match-device=type:ethernet,except:interface-name:ens6\n")
+
+	// A NIC without a name cannot be excepted, so no NIC is left unmanaged
+	update(NetworkInterface{HwAddr: "52:54:00:12:34:56"})
+	assert.NoFileExists(t, confPath)
 }
 
 func TestConvertToCos_Remove_CPUManagerState(t *testing.T) {
