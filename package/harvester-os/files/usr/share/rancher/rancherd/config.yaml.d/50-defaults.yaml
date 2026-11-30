@@ -1,7 +1,7 @@
 rancherValues:
   image:
     pullPolicy: IfNotPresent
-    repository: rancher/rancher
+    repository: rancher/rancher-server
   noDefaultAdmin: false
   features: multi-cluster-management=false,multi-cluster-management-agent=false,managed-system-upgrade-controller=false,crt-token-ttl-rotation=false
   useBundledSystemChart: true
