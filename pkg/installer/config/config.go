@@ -198,6 +198,10 @@ type Install struct {
 	// The first create node also uses it to bootstrap cluster-wide storage defaults.
 	SkipLonghornDefaultDisk bool `json:"skipLonghornDefaultDisk,omitempty"`
 
+	// Filesystem identities captured after formatting in binaries-only installs.
+	OEMFsUUID  string `json:"oemFsUUID,omitempty" yaml:"oemFsUUID,omitempty"`
+	DataFsUUID string `json:"dataFsUUID,omitempty" yaml:"dataFsUUID,omitempty"`
+
 	Webhooks                []Webhook            `json:"webhooks,omitempty"`
 	Addons                  map[string]Addon     `json:"addons,omitempty"`
 	Harvester               HarvesterChartValues `json:"harvester,omitempty"`

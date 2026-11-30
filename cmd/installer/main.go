@@ -28,6 +28,25 @@ Executes the Harvester installer if no command is specified.`,
 
 		Commands: []*cli.Command{
 			{
+				Name:  "record-install-disks",
+				Usage: "Record filesystem UUIDs after formatting the selected installation disks",
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:     "config",
+						Usage:    "Harvester config file",
+						Required: true,
+					},
+					&cli.StringFlag{
+						Name:     "oem-mount",
+						Usage:    "Target OEM mountpoint",
+						Required: true,
+					},
+				},
+				Action: func(ctx context.Context, cmd *cli.Command) error {
+					return config.RecordInstallDisks(ctx, cmd.String("config"), cmd.String("oem-mount"))
+				},
+			},
+			{
 				Name:  "generate-network-config",
 				Usage: "Generate NetworkManager connection profiles",
 				Flags: []cli.Flag{
