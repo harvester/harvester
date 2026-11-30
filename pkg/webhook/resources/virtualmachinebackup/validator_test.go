@@ -61,7 +61,58 @@ func TestCreateRecoveredBackup(t *testing.T) {
 	}
 }
 
-func TestCheckBackupVolumeSnapshotClassLonghornV2(t *testing.T) {
+func TestCreateWithLonghornV2Volumes(t *testing.T) {
+	const namespace = "default"
+	for _, backupType := range []v1beta1.BackupType{
+		v1beta1.Backup, v1beta1.Restic, v1beta1.Kopia, v1beta1.Snapshot,
+	} {
+		for _, tt := range []struct {
+			name     string
+			pvcNames []string
+		}{
+			{name: "Longhorn v2 only", pvcNames: []string{"longhorn-pvc"}},
+			{name: "mixed CSI volumes", pvcNames: []string{"other-pvc", "longhorn-pvc"}},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", backupType, tt.name), func(t *testing.T) {
+				clientset := fake.NewSimpleClientset(
+					newVM(namespace, "test-vm", tt.pvcNames...),
+					newCSIDriverConfigSetting(),
+					newPVCWithMode(namespace, "longhorn-pvc", "longhorn-pv", "longhorn",
+						ptr.To(corev1.PersistentVolumeBlock)),
+					newPVCWithMode(namespace, "other-pvc", "other-pv", "other",
+						ptr.To(corev1.PersistentVolumeBlock)),
+					newStorageClass("longhorn", util.CSIProvisionerLonghorn),
+					newStorageClass("other", "example.com/csi"),
+					newLonghornVolume("longhorn-pv", longhornv1beta2.DataEngineTypeV2),
+					&v1beta1.Setting{
+						ObjectMeta: metav1.ObjectMeta{Name: settings.BackupTargetSettingName},
+						Value:      `{"type":"s3","bucketName":"backups","thirdPartyBackupEnabled":true}`,
+					},
+				)
+				validator := &virtualMachineBackupValidator{
+					vms:                fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
+					setting:            fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings),
+					pvcCache:           fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims),
+					volumeCache:        fakeclients.LonghornVolumeCache(clientset.LonghornV1beta2().Volumes),
+					scCache:            fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
+					resourceQuotaCache: absentQuotaCache{},
+					vmimCache:          emptyMigrationCache{},
+					vmbr:               common.NewVMBackupReader(),
+				}
+
+				err := validator.Create(nil, newVMBackup(namespace, "test-vm", backupType))
+				if backupType == v1beta1.Snapshot {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorContains(t, err, "contains Longhorn v2 volume longhorn-pv")
+				require.ErrorContains(t, err, "only local snapshots are supported")
+			})
+		}
+	}
+}
+
+func TestCheckBackupVolumesLonghornV2(t *testing.T) {
 	const (
 		namespace = "default"
 		vmName    = "test-vm"
@@ -151,7 +202,7 @@ func TestCheckBackupVolumeSnapshotClassLonghornV2(t *testing.T) {
 			},
 		},
 		{
-			name:       "data mover backup allows Longhorn v2 volume",
+			name:       "restic backup rejects Longhorn v2 volume",
 			backupType: v1beta1.Restic,
 			objects: []runtime.Object{
 				newCSIDriverConfigSetting(),
@@ -159,6 +210,20 @@ func TestCheckBackupVolumeSnapshotClassLonghornV2(t *testing.T) {
 				newStorageClass(longhornSC, util.CSIProvisionerLonghorn),
 				newLonghornVolume(pvName, longhornv1beta2.DataEngineTypeV2),
 			},
+			wantErr:     true,
+			errContains: "contains Longhorn v2 volume",
+		},
+		{
+			name:       "kopia backup rejects Longhorn v2 volume",
+			backupType: v1beta1.Kopia,
+			objects: []runtime.Object{
+				newCSIDriverConfigSetting(),
+				newPVC(namespace, pvcName, pvName, longhornSC),
+				newStorageClass(longhornSC, util.CSIProvisionerLonghorn),
+				newLonghornVolume(pvName, longhornv1beta2.DataEngineTypeV2),
+			},
+			wantErr:     true,
+			errContains: "contains Longhorn v2 volume",
 		},
 	}
 
@@ -173,9 +238,9 @@ func TestCheckBackupVolumeSnapshotClassLonghornV2(t *testing.T) {
 				vmbr:        common.NewVMBackupReader(),
 			}
 
-			err := validator.checkBackupVolumeSnapshotClass(
+			err := validator.checkBackupVolumes(
 				newVM(namespace, vmName, pvcName),
-				newVMBackup(namespace, vmName, tt.backupType),
+				tt.backupType,
 			)
 			if tt.wantErr {
 				if err == nil {
@@ -193,7 +258,7 @@ func TestCheckBackupVolumeSnapshotClassLonghornV2(t *testing.T) {
 	}
 }
 
-func TestCheckDataMoverVolumes(t *testing.T) {
+func TestCheckBackupVolumesModes(t *testing.T) {
 	const (
 		namespace  = "default"
 		vmName     = "test-vm"
@@ -249,46 +314,68 @@ func TestCheckDataMoverVolumes(t *testing.T) {
 		{
 			name:       "kopia rejects Longhorn v1 among other volumes",
 			backupType: v1beta1.Kopia,
-			pvcNames:   []string{"longhorn-v2-pvc", "longhorn-v1-pvc"},
+			pvcNames:   []string{"lvm-pvc", "longhorn-v1-pvc"},
 			objects: []runtime.Object{
 				newPVCWithMode(namespace, "longhorn-v1-pvc", "longhorn-v1-pv", longhornSC, &blockMode),
-				newPVCWithMode(namespace, "longhorn-v2-pvc", "longhorn-v2-pv", longhornSC, &blockMode),
+				newPVCWithMode(namespace, "lvm-pvc", "lvm-pv", lvmSC, &blockMode),
 				newStorageClass(longhornSC, util.CSIProvisionerLonghorn),
+				newStorageClass(lvmSC, util.CSIProvisionerLVM),
 				newLonghornVolume("longhorn-v1-pv", longhornv1beta2.DataEngineTypeV1),
-				newLonghornVolume("longhorn-v2-pv", longhornv1beta2.DataEngineTypeV2),
 			},
 			wantErr:     true,
 			errContains: "Longhorn v1 PVC default/longhorn-v1-pvc is not supported",
 		},
 		{
-			name:       "kopia allows Longhorn v2 and LVM volumes",
-			backupType: v1beta1.Kopia,
-			pvcNames:   []string{"longhorn-v2-pvc", "lvm-pvc"},
+			name:       "restic allows LVM block volumes",
+			backupType: v1beta1.Restic,
+			pvcNames:   []string{"lvm-pvc"},
 			objects: []runtime.Object{
-				newPVCWithMode(namespace, "longhorn-v2-pvc", "longhorn-v2-pv", longhornSC, &blockMode),
 				newPVCWithMode(namespace, "lvm-pvc", "lvm-pv", lvmSC, &blockMode),
-				newStorageClass(longhornSC, util.CSIProvisionerLonghorn),
 				newStorageClass(lvmSC, util.CSIProvisionerLVM),
-				newLonghornVolume("longhorn-v2-pv", longhornv1beta2.DataEngineTypeV2),
+			},
+		},
+		{
+			name:       "kopia allows LVM volumes",
+			backupType: v1beta1.Kopia,
+			pvcNames:   []string{"lvm-pvc"},
+			objects: []runtime.Object{
+				newPVCWithMode(namespace, "lvm-pvc", "lvm-pv", lvmSC, &blockMode),
+				newStorageClass(lvmSC, util.CSIProvisionerLVM),
 			},
 		},
 		{
 			name:       "native backup does not require block volumes",
 			backupType: v1beta1.Backup,
+			pvcNames:   []string{"longhorn-v1-pvc"},
+			objects: []runtime.Object{
+				newPVCWithMode(namespace, "longhorn-v1-pvc", "longhorn-v1-pv", longhornSC, &filesystemMode),
+				newStorageClass(longhornSC, util.CSIProvisionerLonghorn),
+				newLonghornVolume("longhorn-v1-pv", longhornv1beta2.DataEngineTypeV1),
+			},
+		},
+		{
+			name:       "snapshot allows LVM filesystem volumes",
+			backupType: v1beta1.Snapshot,
 			pvcNames:   []string{"lvm-pvc"},
+			objects: []runtime.Object{
+				newPVCWithMode(namespace, "lvm-pvc", "lvm-pv", lvmSC, &filesystemMode),
+				newStorageClass(lvmSC, util.CSIProvisionerLVM),
+			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			clientset := fake.NewSimpleClientset(tt.objects...)
+			objects := append([]runtime.Object{newCSIDriverConfigSetting()}, tt.objects...)
+			clientset := fake.NewSimpleClientset(objects...)
 			validator := &virtualMachineBackupValidator{
+				setting:     fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings),
 				pvcCache:    fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims),
 				volumeCache: fakeclients.LonghornVolumeCache(clientset.LonghornV1beta2().Volumes),
 				scCache:     fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
 			}
 
-			err := validator.checkDataMoverVolumes(newVM(namespace, vmName, tt.pvcNames...), tt.backupType)
+			err := validator.checkBackupVolumes(newVM(namespace, vmName, tt.pvcNames...), tt.backupType)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")
@@ -459,7 +546,17 @@ func newCSIDriverConfigSetting() *v1beta1.Setting {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: settings.CSIDriverConfigSettingName,
 		},
-		Default: `{"driver.longhorn.io":{"volumeSnapshotClassName":"longhorn-snapshot","backupVolumeSnapshotClassName":"longhorn"},"example.com/csi":{"volumeSnapshotClassName":"example-snapshot","backupVolumeSnapshotClassName":"example-backup"}}`,
+		Default: `{
+			"driver.longhorn.io": {
+				"volumeSnapshotClassName":"longhorn-snapshot",
+				"backupVolumeSnapshotClassName":"longhorn"
+			},
+			"example.com/csi": {
+				"volumeSnapshotClassName":"example-snapshot",
+				"backupVolumeSnapshotClassName":"example-backup"
+			},
+			"lvm.driver.harvesterhci.io": {"volumeSnapshotClassName":"lvm-snapshot"}
+		}`,
 	}
 }
 
