@@ -1735,6 +1735,51 @@ annotate_management_cluster_provisioning_administrated() {
   kubectl annotate clusters.management.cattle.io local provisioning.cattle.io/administrated=true --overwrite
 }
 
+# Since Rancher v2.16.0, the planner runs the pre-bootstrap flow for every
+# cluster that is not marked PreBootstrapped, and the Ready condition of a
+# management cluster is a summary of ProbeSucceeded and ControllersRunning.
+# These conditions are only reported by the multi-cluster-management
+# controllers, which do not run in the embedded Rancher. Without them the
+# planner stops delivering plans to the nodes after Rancher is upgraded.
+set_management_cluster_conditions() {
+  local condition_types='["ProbeSucceeded","ControllersRunning","PreBootstrapped"]'
+  local cluster_file="$UPGRADE_TMP_DIR/management-cluster-local.json"
+  mkdir -p "$UPGRADE_TMP_DIR"
+
+  local i=0
+  while [[ "$i" -lt 10 ]]; do
+    i=$((i + 1))
+
+    if ! kubectl get clusters.management.cattle.io local -o json > "$cluster_file"; then
+      echo "Fail to get management cluster 'local', retry..."
+      sleep 3
+      continue
+    fi
+
+    if jq -e --argjson types "$condition_types" \
+      '[.status.conditions[]? | select(.status == "True") | .type] as $ready | $types - $ready | length == 0' \
+      "$cluster_file" > /dev/null; then
+      echo "Management cluster 'local' already has conditions $condition_types"
+      return
+    fi
+
+    echo "Set conditions $condition_types of management cluster 'local' to True"
+    jq --argjson types "$condition_types" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      '.status.conditions = ([.status.conditions[]? | select(.type as $t | $types | index($t) | not)]
+        + ($types | map({type: ., status: "True", lastUpdateTime: $now})))' \
+      "$cluster_file" > "$cluster_file.new"
+    if kubectl replace --subresource=status -f "$cluster_file.new"; then
+      return
+    fi
+
+    echo "Fail to update management cluster 'local', retry..."
+    sleep 3
+  done
+
+  echo "[ERROR] Fail to set conditions of management cluster 'local'."
+  exit 1
+}
+
 wait_repo
 detect_repo
 detect_upgrade
@@ -1745,6 +1790,7 @@ skip_restart_rancher_system_agent
 disable_kubevirt_workload_live_migration
 apply_tls_internal_cn_allowed_services_setting
 annotate_management_cluster_provisioning_administrated
+set_management_cluster_conditions
 upgrade_rancher
 patch_local_cluster_details
 update_local_rke_state_secret
