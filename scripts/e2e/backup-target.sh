@@ -34,7 +34,9 @@ start() {
     done
     mkdir -p "$state_dir"
     image="harvester-e2e-minio:$(sha256sum "$script_dir/Dockerfile.minio" | cut -c1-16)"
-    docker buildx build --load -f "$script_dir/Dockerfile.minio" -t "$image" "$script_dir"
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        docker buildx build --load -f "$script_dir/Dockerfile.minio" -t "$image" "$script_dir"
+    fi
 
     MINIO_ROOT_USER=$(openssl rand -hex 10)
     MINIO_ROOT_PASSWORD=$(openssl rand -hex 32)

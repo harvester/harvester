@@ -16,8 +16,10 @@ for that job.
 The helper writes a private `robot.env` file with `BACKUP_TARGET_ENDPOINT`,
 `BACKUP_TARGET_BUCKET_NAME`, `BACKUP_TARGET_BUCKET_REGION`,
 `BACKUP_TARGET_ACCESS_KEY_ID`, and `BACKUP_TARGET_SECRET_ACCESS_KEY`. The workflow
-appends these values to the tests repository's `.env`. Credentials are masked in
-GitHub Actions and the generated files are removed during cleanup.
+appends these values to a private environment file under `RUNNER_TEMP`, outside
+the Docker build context, and passes it through `docker-run.sh --env`. This also
+supports older tests without a `.dockerignore`. Credentials are masked in GitHub
+Actions and the generated files are removed during cleanup.
 
 CI never reads or modifies the Harvester `backup-target` Setting CR. Robot
 configures it from these variables, waits for it to become ready, and runs the
@@ -25,11 +27,19 @@ backup/restore cases selected by `pr-baseline`. The tests runner resets a target
 it created after all parallel suites finish. Existing matching targets are
 reused; conflicting targets fail setup rather than losing their credentials.
 
-The basic backup suite writes a guest file and verifies SHA-256 after both
-restore modes. The workflow passes the node key from `admin.private_key_path`
-in `harvester-dev/config.yaml` through the private `.env` as `SSH_PRIVATE_KEY`.
-Robot generates a separate guest keypair. Its existing SSH helper uses the
-node as a jump host, enabling SSH forwarding if needed.
+S3 target setup and guest data verification require
+[tests PR #3092](https://github.com/harvester/tests/pull/3092). Older tests can
+run the existing baseline, but skip backup suites unless a target is already
+configured or an NFS endpoint is supplied.
+
+With those tests, the basic backup suite writes a guest file and verifies
+SHA-256 after both restore modes. The workflow passes the node key from `admin.private_key_path`
+in `harvester-dev/config.yaml` through the private environment file as
+`SSH_PRIVATE_KEY`. The workflow overrides the Robot variable with `configured`
+so failure diagnostics cannot print the node key; the SSH helper reads the real
+key directly from the environment. Robot generates a separate guest keypair.
+Its existing SSH helper uses the node as a jump host, enabling SSH forwarding
+if needed.
 
 The workflow's `always()` cleanup removes the container, volume, and credential
 files, including after a test or setup failure. It saves MinIO logs with the test

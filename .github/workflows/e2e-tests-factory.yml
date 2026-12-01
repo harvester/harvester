@@ -273,8 +273,10 @@ jobs:
         cd qa-tests/harvester_robot_tests/
 
         umask 077
-        trap 'rm -f .env' EXIT
-        cat > .env <<EOF
+        # Older tests include the entire build context in their Docker image.
+        test_env=$(mktemp "$RUNNER_TEMP/harvester-e2e-env.XXXXXX")
+        trap 'rm -f "$test_env"' EXIT
+        cat > "$test_env" <<EOF
         HARVESTER_OPERATION_STRATEGY="crd"
         CDI_STORAGE_BACKEND="$CDI_STORAGE_BACKEND"
         HARVESTER_ENDPOINT="https://$(yq -e '.vip' "$HOME/harvester-dev/config.yaml")"
@@ -289,12 +291,15 @@ jobs:
           node_key="$HOME/harvester-dev/$node_key"
         fi
         test -s "$node_key"
-        printf 'SSH_PRIVATE_KEY=%q\n' "$(cat -- "$node_key")" >> .env
-        cat "$E2E_BACKUP_TARGET_ENV" >> .env
+        printf 'SSH_PRIVATE_KEY=%q\n' "$(cat -- "$node_key")" >> "$test_env"
+        cat "$E2E_BACKUP_TARGET_ENV" >> "$test_env"
 
         run_tests() {
           local output="$1"; shift
-          ./docker-run.sh --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" -- -p 8 "$@"
+          # SSH reads the key from the environment; Robot must not log its value.
+          ./docker-run.sh --env "$test_env" \
+            --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" \
+            -- -p 8 -v SSH_PRIVATE_KEY:configured "$@"
         }
 
         # Keep going after a failure so every requested run reports results.
