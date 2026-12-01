@@ -23,7 +23,7 @@ remove_minio() {
 
 start() {
     local host=${1:?Management bridge IP is required}
-    local image port endpoint
+    local image port endpoint repo_password
 
     # A runner executes one job at a time. Other runners on this host have
     # different owner labels, so recovering from an interrupted job is isolated.
@@ -38,10 +38,12 @@ start() {
 
     MINIO_ROOT_USER=$(openssl rand -hex 10)
     MINIO_ROOT_PASSWORD=$(openssl rand -hex 32)
+    repo_password=$(openssl rand -hex 32)
     export MINIO_ROOT_USER MINIO_ROOT_PASSWORD
     if [[ ${GITHUB_ACTIONS:-} == true ]]; then
         echo "::add-mask::$MINIO_ROOT_USER"
         echo "::add-mask::$MINIO_ROOT_PASSWORD"
+        echo "::add-mask::$repo_password"
     fi
     printf 'MINIO_ROOT_USER=%s\nMINIO_ROOT_PASSWORD=%s\n' \
         "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" > "$state_dir/credentials"
@@ -74,7 +76,8 @@ start() {
         BACKUP_TARGET_BUCKET_NAME "$bucket" \
         BACKUP_TARGET_BUCKET_REGION us-east-1 \
         BACKUP_TARGET_ACCESS_KEY_ID "$MINIO_ROOT_USER" \
-        BACKUP_TARGET_SECRET_ACCESS_KEY "$MINIO_ROOT_PASSWORD" > "$state_dir/robot.env"
+        BACKUP_TARGET_SECRET_ACCESS_KEY "$MINIO_ROOT_PASSWORD" \
+        BACKUP_TARGET_REPOSITORY_PASSWORD "$repo_password" > "$state_dir/robot.env"
     rm -f "$state_dir/credentials"
     if [[ -n ${GITHUB_ENV:-} ]]; then
         printf 'E2E_BACKUP_TARGET_ENV=%s\n' "$state_dir/robot.env" >> "$GITHUB_ENV"

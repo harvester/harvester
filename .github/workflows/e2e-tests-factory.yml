@@ -305,6 +305,15 @@ jobs:
         # Keep going after a failure so every requested run reports results.
         rc=0
         run_tests "${{ env.test_results_dir }}" -i "$TEST_TAGS" || rc=$?
+        # This suite changes backup-target and provisions LVM storage. Keep it
+        # outside the parallel baseline, which also uses both resources.
+        third_party_suite=tests/regression/backup/test_vm_backup_third_party.robot
+        if [[ -f "$third_party_suite" && "$CDI_STORAGE_BACKEND" == lvm ]]; then
+          run_tests "${{ env.test_results_dir }}/third-party-backup" \
+            -f "$third_party_suite" || rc=$?
+        else
+          echo "Skipping third-party backup: requires companion tests and CDI storage lvm"
+        fi
         n=0
         for f in $TEST_FILES; do
           n=$((n + 1))

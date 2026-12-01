@@ -15,7 +15,9 @@ for that job.
 
 The helper writes a private `robot.env` file with `BACKUP_TARGET_ENDPOINT`,
 `BACKUP_TARGET_BUCKET_NAME`, `BACKUP_TARGET_BUCKET_REGION`,
-`BACKUP_TARGET_ACCESS_KEY_ID`, and `BACKUP_TARGET_SECRET_ACCESS_KEY`. The workflow
+`BACKUP_TARGET_ACCESS_KEY_ID`, `BACKUP_TARGET_SECRET_ACCESS_KEY`, and
+`BACKUP_TARGET_REPOSITORY_PASSWORD`. The repository password is generated
+independently of the S3 credentials. The workflow
 appends these values to a private environment file under `RUNNER_TEMP`, outside
 the Docker build context, and passes it through `docker-run.sh --env`. This also
 supports older tests without a `.dockerignore`. Credentials are masked in GitHub
@@ -55,3 +57,27 @@ For a local Docker/S3 smoke check, ensure Docker Buildx is installed and set
 `./scripts/e2e/backup-target.sh start 127.0.0.1` followed by
 `./scripts/e2e/backup-target.sh stop`. Neither command requires a kubeconfig.
 The connection details are in `$RUNNER_TEMP/harvester-e2e-minio-<owner>-<run>/robot.env`.
+
+## Third-party VM backup and restore
+
+When the selected tests branch contains
+`tests/regression/backup/test_vm_backup_third_party.robot` and CDI storage is
+`lvm`, the workflow runs that suite separately after `pr-baseline`. Its results
+are stored under `third-party-backup` in the same artifact. The suite runs even
+if baseline fails, and either failure makes the E2E job fail. Older tests
+branches remain usable; the workflow logs a skip when the suite is absent or
+LVM is disabled.
+
+The suite reuses the per-job MinIO server and node SSH key, enables third-party
+backups with the private repository password, and uses the existing CDI/LVM
+provisioning helpers. Restic and Kopia each perform backup, new-VM restore,
+replacement restore, and guest checksum validation. The separate invocation
+allows baseline target/storage cleanup to finish before the new suite starts.
+The tests runner still owns Setting configuration and cleanup; the workflow
+never writes credentials directly to the cluster.
+
+This development phase builds on Harvester #12481 and tests #3092/#3040, and
+requires the backend behavior from Harvester #12013/#12383. Select the companion
+tests development branch through `E2E-Tests-Repo` and `E2E-Tests-Branch` in the PR
+body until those tests merge. No `E2E-Tests-Files` override is needed for the
+third-party suite.
