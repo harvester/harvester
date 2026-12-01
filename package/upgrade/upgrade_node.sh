@@ -724,8 +724,18 @@ list_networkmanager_profile_nics() {
         ;;
       vlan)
         nic=$(chroot $HOST_DIR nmcli -g vlan.parent connection show "$uuid") || return 1
+        mac=$(chroot $HOST_DIR nmcli -g 802-3-ethernet.mac-address connection show "$uuid") || return 1
+        # vlan.parent can also be empty, when the MAC address names the parent, or the UUID of the
+        # parent's profile, whose own entry prints the NIC.
+        if [[ "$nic" =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]]; then
+          nic=""
+        elif [ -z "$nic$mac" ]; then
+          echo "the VLAN profile in $file does not name its parent NIC" >&2
+          return 1
+        fi
         # The parent of vlan-mgmt is mgmt-br, which is not an Ethernet NIC.
         [ -z "$nic" ] || [ "$nic" = mgmt-br ] || echo "interface-name:$nic"
+        [ -z "$mac" ] || echo "mac:${mac//\\/}"
         ;;
       bond|bridge|loopback) ;;
       *)
