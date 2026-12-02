@@ -485,9 +485,11 @@ func hostNetworkConfigReady(hnc *networkv1.HostNetworkConfig) bool {
 	if hnc.DeletionTimestamp != nil || hnc.Labels[util.RWXNetworkManagedLabel] != "true" || len(hnc.Spec.HostIPs) == 0 {
 		return false
 	}
-	for node := range hnc.Spec.HostIPs {
+	// The network controller reports the applied address, not the immutable
+	// cluster network and VLAN. A Ready condition alone can describe an old IP.
+	for node, address := range hnc.Spec.HostIPs {
 		status, ok := hnc.Status.NodeStatus[node]
-		if !ok || status.ClusterNetwork != hnc.Spec.ClusterNetwork || status.VlanID != hnc.Spec.VlanID {
+		if !ok || status.Network == nil || status.Network.IPv4 != string(address) {
 			return false
 		}
 		ready := false
