@@ -251,6 +251,39 @@ jobs:
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
+    # Development validation for longhorn/longhorn#14689. E2E reuses a golden
+    # cluster, so changing chart defaults alone would not change its image.
+    - name: Use backing-image-manager v1.13.x-head
+      timeout-minutes: 10
+      env:
+        BI_IMAGE: longhornio/backing-image-manager:v1.13.x-head
+      run: |
+        set -euo pipefail
+        export KUBECONFIG="$HOME/harvester-dev/kubeconfig"
+
+        # Resolve the mutable head tag for this run, avoiding a cached old image.
+        digest=$(docker buildx imagetools inspect "$BI_IMAGE" --format '{{json .Manifest}}' |
+          jq -er '.digest | select(startswith("sha256:"))')
+        image="$BI_IMAGE@$digest"
+        command=$(kubectl -n longhorn-system get daemonset longhorn-manager -o json |
+          jq -ce --arg image "$image" '
+            .spec.template.spec.containers[] | select(.name == "longhorn-manager") |
+            .command | index("--backing-image-manager-image") as $i |
+            if $i == null or .[$i + 1] == null then
+              error("Longhorn manager command has no backing image manager image")
+            else .[$i + 1] = $image end')
+        patch=$(jq -cn --argjson command "$command" '
+          {spec: {template: {spec: {containers: [
+            {name: "longhorn-manager", command: $command}
+          ]}}}}')
+        kubectl -n longhorn-system patch daemonset longhorn-manager \
+          --type=strategic -p "$patch"
+        kubectl -n longhorn-system rollout status daemonset/longhorn-manager --timeout=5m
+        # Manager startup writes this read-only setting from its command flag.
+        kubectl -n longhorn-system wait settings.longhorn.io/default-backing-image-manager-image \
+          --for="jsonpath={.value}=$image" --timeout=2m
+        echo "Backing image manager for E2E: \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+
     - name: Create temporary S3 backup target
       id: backup_target
       timeout-minutes: 20
