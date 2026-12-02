@@ -2869,7 +2869,7 @@ func addConfirmInstallPanel(c *Console) error {
 			if err = confirmV.Close(); err != nil {
 				return err
 			}
-			return showNext(c, installPanel)
+			return showNext(c, askCreatePanel)
 		},
 		gocui.KeyEsc: func(_ *gocui.Gui, _ *gocui.View) error {
 			if err = confirmV.Close(); err != nil {
