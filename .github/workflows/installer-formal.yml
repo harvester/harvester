@@ -1,0 +1,43 @@
+name: Installer formal check
+
+# Model-checks the installer TUI navigation with hformal (TLA+ / TLC).
+# https://github.com/pohanhuang/harvester-formal
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      formal_ref:
+        description: harvester-formal ref to use
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      TLA2TOOLS: ${{ github.workspace }}/tla2tools.jar
+    steps:
+      - name: Checkout harvester
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Checkout harvester-formal
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: pohanhuang/harvester-formal
+          ref: ${{ inputs.formal_ref || 'main' }}
+          path: formal
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: formal/go.mod
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Download TLC 2.19 (tlaplus v1.7.4)
+        run: |
+          curl -fsSL -o "$TLA2TOOLS" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $TLA2TOOLS" | sha256sum -c -
+      - name: Check installer model against this checkout
+        run: make -C formal check COMPONENT=installer SRC="$GITHUB_WORKSPACE"
