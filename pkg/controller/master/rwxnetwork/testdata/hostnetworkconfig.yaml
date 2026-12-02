@@ -1,0 +1,42 @@
+# HostNetworkConfig shape observed in the RWX E2E lab (run 47088288803, attempt 3).
+apiVersion: network.harvesterhci.io/v1beta1
+kind: HostNetworkConfig
+metadata:
+  name: rwx-network
+  labels:
+    rwx-network.settings.harvesterhci.io/managed: "true"
+spec:
+  clusterNetwork: cluster-vl
+  vlanID: 1
+  mode: static
+  ipFamily: ipv4
+  ips:
+    node1: 192.168.100.240/24
+    node2: 192.168.100.241/24
+    node3: 192.168.100.242/24
+status:
+  nodeStatus:
+    node1:
+      mode: static
+      ipFamily: ipv4
+      network:
+        ipv4: 192.168.100.240/24
+      conditions:
+      - type: ready
+        status: "True"
+    node2:
+      mode: static
+      ipFamily: ipv4
+      network:
+        ipv4: 192.168.100.241/24
+      conditions:
+      - type: ready
+        status: "True"
+    node3:
+      mode: static
+      ipFamily: ipv4
+      network:
+        ipv4: 192.168.100.242/24
+      conditions:
+      - type: ready
+        status: "True"
