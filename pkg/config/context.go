@@ -5,7 +5,6 @@ import (
 
 	ctlnodeharvester "github.com/harvester/node-manager/pkg/generated/controllers/node.harvesterhci.io"
 	helmv1 "github.com/k3s-io/helm-controller/pkg/generated/controllers/helm.cattle.io"
-	dashboardapi "github.com/kubernetes/dashboard/src/app/backend/auth/api"
 	"github.com/rancher/lasso/pkg/controller"
 	catalogv1 "github.com/rancher/rancher/pkg/generated/controllers/catalog.cattle.io"
 	rancherv3 "github.com/rancher/rancher/pkg/generated/controllers/management.cattle.io"
@@ -39,6 +38,7 @@ import (
 	loggingv1 "github.com/harvester/harvester/pkg/generated/controllers/logging.banzaicloud.io"
 	longhornv1 "github.com/harvester/harvester/pkg/generated/controllers/longhorn.io"
 	monitoringv1 "github.com/harvester/harvester/pkg/generated/controllers/monitoring.coreos.com"
+	harvnetworkv1 "github.com/harvester/harvester/pkg/generated/controllers/network.harvesterhci.io"
 	"github.com/harvester/harvester/pkg/generated/controllers/networking.k8s.io"
 	snapshotv1 "github.com/harvester/harvester/pkg/generated/controllers/snapshot.storage.k8s.io"
 	ctlharvstoragev1 "github.com/harvester/harvester/pkg/generated/controllers/storage.k8s.io"
@@ -60,6 +60,7 @@ type Options struct {
 	RancherEmbedded bool
 	RancherURL      string
 	HCIMode         bool
+	SQLCache        bool
 }
 
 type Scaled struct {
@@ -86,8 +87,7 @@ type Scaled struct {
 	CdiUploadFactory         *ctlcdiuploadv1.Factory
 	starters                 []start.Starter
 
-	Management   *Management
-	TokenManager dashboardapi.TokenManager
+	Management *Management
 }
 
 type Management struct {
@@ -105,6 +105,7 @@ type Management struct {
 	DiscoveryFactory          *ctldiscoveryv1.Factory
 	CniFactory                *cniv1.Factory
 	WhereaboutsCNIFactory     *whereaboutcniv1.Factory
+	HarvesterNetworkFactory   *harvnetworkv1.Factory
 	AppsFactory               *appsv1.Factory
 	BatchFactory              *batchv1.Factory
 	RbacFactory               *rbacv1.Factory
@@ -343,6 +344,13 @@ func setupManagement(ctx context.Context, restConfig *rest.Config, opts *generic
 	}
 	management.WhereaboutsCNIFactory = whereaboutscni
 	management.starters = append(management.starters, whereaboutscni)
+
+	harvesterNetwork, err := harvnetworkv1.NewFactoryFromConfigWithOptions(restConfig, (*harvnetworkv1.FactoryOptions)(opts))
+	if err != nil {
+		return nil, err
+	}
+	management.HarvesterNetworkFactory = harvesterNetwork
+	management.starters = append(management.starters, harvesterNetwork)
 
 	apps, err := appsv1.NewFactoryFromConfigWithOptions(restConfig, opts)
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	v1 "k8s.io/api/admissionregistration/v1"
 	"k8s.io/client-go/rest"
 
+	ctlcdiv1 "github.com/harvester/harvester/pkg/generated/controllers/cdi.kubevirt.io"
 	ctlclusterv1 "github.com/harvester/harvester/pkg/generated/controllers/cluster.x-k8s.io"
 	ctlharvestercorev1 "github.com/harvester/harvester/pkg/generated/controllers/core"
 	ctldiscoveryv1 "github.com/harvester/harvester/pkg/generated/controllers/discovery.k8s.io"
@@ -24,6 +25,7 @@ import (
 	ctllonghornv1 "github.com/harvester/harvester/pkg/generated/controllers/longhorn.io"
 	ctlnetwork "github.com/harvester/harvester/pkg/generated/controllers/network.harvesterhci.io"
 	ctlsnapshotv1 "github.com/harvester/harvester/pkg/generated/controllers/snapshot.storage.k8s.io"
+	ctlwhereaboutsv1 "github.com/harvester/harvester/pkg/generated/controllers/whereabouts.cni.cncf.io"
 )
 
 type Clients struct {
@@ -32,6 +34,7 @@ type Clients struct {
 	HarvesterFactory         *ctlharvesterv1.Factory
 	HarvesterCoreFactory     *ctlharvestercorev1.Factory
 	KubevirtFactory          *ctlkubevirtv1.Factory
+	CdiFactory               *ctlcdiv1.Factory
 	CNIFactory               *ctlcniv1.Factory
 	SnapshotFactory          *ctlsnapshotv1.Factory
 	FleetFactory             *ctlfleetv1.Factory
@@ -45,6 +48,7 @@ type Clients struct {
 	LoggingFactory           *ctlloggingv1.Factory
 	AppsFactory              *ctlappsv1.Factory
 	KubeovnFactory           *ctlkubeovnv1.Factory
+	WhereaboutsFactory       *ctlwhereaboutsv1.Factory
 }
 
 func New(ctx context.Context, rest *rest.Config, threadiness int, crdExists bool) (*Clients, error) {
@@ -81,6 +85,15 @@ func New(ctx context.Context, rest *rest.Config, threadiness int, crdExists bool
 	}
 
 	if err = kubevirtFactory.Start(ctx, threadiness); err != nil {
+		return nil, err
+	}
+
+	cdiFactory, err := ctlcdiv1.NewFactoryFromConfigWithOptions(rest, clients.FactoryOptions)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = cdiFactory.Start(ctx, threadiness); err != nil {
 		return nil, err
 	}
 
@@ -170,6 +183,11 @@ func New(ctx context.Context, rest *rest.Config, threadiness int, crdExists bool
 		return nil, err
 	}
 
+	whereaboutsFactory, err := ctlwhereaboutsv1.NewFactoryFromConfigWithOptions(rest, clients.FactoryOptions)
+	if err != nil {
+		return nil, err
+	}
+
 	var kubeovnFactory *ctlkubeovnv1.Factory
 	if crdExists {
 		kubeovnFactory, err = ctlkubeovnv1.NewFactoryFromConfigWithOptions(rest, clients.FactoryOptions)
@@ -186,6 +204,7 @@ func New(ctx context.Context, rest *rest.Config, threadiness int, crdExists bool
 		HarvesterFactory:         harvesterFactory,
 		HarvesterCoreFactory:     harvesterCoreFactory,
 		KubevirtFactory:          kubevirtFactory,
+		CdiFactory:               cdiFactory,
 		CNIFactory:               cniFactory,
 		SnapshotFactory:          snapshotFactory,
 		FleetFactory:             fleetFactory,
@@ -199,5 +218,6 @@ func New(ctx context.Context, rest *rest.Config, threadiness int, crdExists bool
 		LoggingFactory:           loggingFactory,
 		AppsFactory:              appsFactory,
 		KubeovnFactory:           kubeovnFactory,
+		WhereaboutsFactory:       whereaboutsFactory,
 	}, nil
 }

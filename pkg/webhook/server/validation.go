@@ -9,6 +9,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	ctlkubeovnv1 "github.com/harvester/harvester/pkg/generated/controllers/kubeovn.io/v1"
+	imagecommon "github.com/harvester/harvester/pkg/image/common"
 	"github.com/harvester/harvester/pkg/volumeremotebackup/common"
 	"github.com/harvester/harvester/pkg/webhook/clients"
 	"github.com/harvester/harvester/pkg/webhook/config"
@@ -36,6 +37,7 @@ import (
 	"github.com/harvester/harvester/pkg/webhook/resources/virtualmachine"
 	"github.com/harvester/harvester/pkg/webhook/resources/virtualmachinebackup"
 	"github.com/harvester/harvester/pkg/webhook/resources/virtualmachineimage"
+	"github.com/harvester/harvester/pkg/webhook/resources/virtualmachineinstance"
 	"github.com/harvester/harvester/pkg/webhook/resources/virtualmachinerestore"
 	"github.com/harvester/harvester/pkg/webhook/resources/volumeremotebackup"
 	"github.com/harvester/harvester/pkg/webhook/resources/volumesnapshot"
@@ -73,6 +75,17 @@ func Validation(clients *clients.Clients, options *config.Options, crdExists boo
 		kubeovnSubnetCache = clients.KubeovnFactory.Kubeovn().V1().Subnet().Cache()
 	}
 
+	imageController := clients.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineImage()
+	vmio, err := imagecommon.GetVMIOperator(
+		imageController,
+		imageController.Cache(),
+		clients.StorageFactory.Storage().V1().StorageClass().Cache(),
+		http.Client{},
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	resources := []types.Resource{}
 	validators := []types.Validator{
 		node.NewValidator(
@@ -107,6 +120,9 @@ func Validation(clients *clients.Clients, options *config.Options, crdExists boo
 				clients.HarvesterFactory.Harvesterhci().V1beta1().Setting().Cache()),
 		),
 		keypair.NewValidator(clients.HarvesterFactory.Harvesterhci().V1beta1().KeyPair().Cache()),
+		virtualmachineinstance.NewValidator(
+			clients.StorageFactory.Storage().V1().StorageClass().Cache(),
+			clients.Core.PersistentVolumeClaim().Cache()),
 		virtualmachine.NewValidator(
 			clients.Core.Namespace().Cache(),
 			clients.Core.Pod().Cache(),
@@ -129,7 +145,10 @@ func Validation(clients *clients.Clients, options *config.Options, crdExists boo
 			clients.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineTemplateVersion().Cache(),
 			clients.StorageFactory.Storage().V1().StorageClass().Cache(),
 			clients.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineBackup().Cache(),
-			clients.K8s.AuthorizationV1().SubjectAccessReviews()),
+			clients.KubevirtFactory.Kubevirt().V1().VirtualMachine().Cache(),
+			clients.CdiFactory.Cdi().V1beta1().DataVolume().Cache(),
+			clients.K8s.AuthorizationV1().SubjectAccessReviews(),
+			vmio),
 		upgrade.NewValidator(
 			clients.HarvesterFactory.Harvesterhci().V1beta1().Upgrade().Cache(),
 			clients.HarvesterFactory.Harvesterhci().V1beta1().Addon().Cache(),
@@ -145,6 +164,7 @@ func Validation(clients *clients.Clients, options *config.Options, crdExists boo
 			clients.KubevirtFactory.Kubevirt().V1().VirtualMachine().Cache(),
 			clients.KubevirtFactory.Kubevirt().V1().VirtualMachineInstance().Cache(),
 			clients.DiscoveryFactory.Discovery().V1().EndpointSlice().Cache(),
+			clients.StorageFactory.Storage().V1().StorageClass().Cache(),
 			&http.Client{
 				Transport: kubeletTransport,
 				Timeout:   time.Second * 20,
@@ -197,6 +217,8 @@ func Validation(clients *clients.Clients, options *config.Options, crdExists boo
 			clients.LonghornFactory.Longhorn().V1beta2().Node().Cache(),
 			clients.Core.Secret().Cache(),
 			clients.CNIFactory.K8s().V1().NetworkAttachmentDefinition().Cache(),
+			clients.HarvesterNetworkFactory.Network().V1beta1().HostNetworkConfig().Cache(),
+			clients.WhereaboutsFactory.Whereabouts().V1alpha1().IPPool().Cache(),
 		),
 		templateversion.NewValidator(
 			clients.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineTemplate().Cache(),

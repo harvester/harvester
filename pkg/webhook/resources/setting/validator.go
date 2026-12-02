@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -49,6 +51,7 @@ import (
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/backup/common"
 	"github.com/harvester/harvester/pkg/containerd"
+	"github.com/harvester/harvester/pkg/controller/master/rwxnetwork"
 	settingctl "github.com/harvester/harvester/pkg/controller/master/setting"
 	"github.com/harvester/harvester/pkg/controller/master/storagenetwork"
 	ctlv1beta1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
@@ -57,6 +60,8 @@ import (
 	ctllhv1b2 "github.com/harvester/harvester/pkg/generated/controllers/longhorn.io/v1beta2"
 	ctlnetworkv1 "github.com/harvester/harvester/pkg/generated/controllers/network.harvesterhci.io/v1beta1"
 	ctlsnapshotv1 "github.com/harvester/harvester/pkg/generated/controllers/snapshot.storage.k8s.io/v1"
+	ctlwhereaboutsv1 "github.com/harvester/harvester/pkg/generated/controllers/whereabouts.cni.cncf.io/v1alpha1"
+	restorecommon "github.com/harvester/harvester/pkg/restore/common"
 	"github.com/harvester/harvester/pkg/settings"
 	"github.com/harvester/harvester/pkg/util"
 	backuputil "github.com/harvester/harvester/pkg/util/backup"
@@ -163,6 +168,8 @@ func NewValidator(
 	lhNodeCache ctllhv1b2.NodeCache,
 	secretCache ctlcorev1.SecretCache,
 	nadCache ctlcniv1.NetworkAttachmentDefinitionCache,
+	hncCache ctlnetworkv1.HostNetworkConfigCache,
+	ipPoolCache ctlwhereaboutsv1.IPPoolCache,
 ) types.Validator {
 	validator := &settingValidator{
 		settingCache:       settingCache,
@@ -182,10 +189,16 @@ func NewValidator(
 		lhNodeCache:        lhNodeCache,
 		secretCache:        secretCache,
 		nadCache:           nadCache,
+		hncCache:           hncCache,
+		ipPoolCache:        ipPoolCache,
 		vmbr:               common.NewVMBackupReader(),
+		vmrr:               restorecommon.NewVMRestoreReader(),
 	}
 
-	validateSettingFuncs[settings.BackupTargetSettingName] = validator.validateBackupTarget
+	validateSettingFuncs[settings.ThirdPartyBackupConfigSettingName] = validator.checkConfigCreate
+	validateSettingUpdateFuncs[settings.ThirdPartyBackupConfigSettingName] = validator.checkConfigUpdate
+	validateSettingDeleteFuncs[settings.ThirdPartyBackupConfigSettingName] = validator.checkConfigDelete
+	validateSettingFuncs[settings.BackupTargetSettingName] = validator.validateBackupSetting
 	validateSettingFuncs[settings.VolumeSnapshotClassSettingName] = validator.validateVolumeSnapshotClass
 	validateSettingUpdateFuncs[settings.BackupTargetSettingName] = validator.validateUpdateBackupTarget
 	validateSettingUpdateFuncs[settings.VolumeSnapshotClassSettingName] = validator.validateUpdateVolumeSnapshotClass
@@ -246,7 +259,10 @@ type settingValidator struct {
 	lhNodeCache        ctllhv1b2.NodeCache
 	secretCache        ctlcorev1.SecretCache
 	nadCache           ctlcniv1.NetworkAttachmentDefinitionCache
+	hncCache           ctlnetworkv1.HostNetworkConfigCache
+	ipPoolCache        ctlwhereaboutsv1.IPPoolCache
 	vmbr               common.VMBackupReader
+	vmrr               restorecommon.VMRestoreReader
 }
 
 func (v *settingValidator) Resource() types.Resource {
@@ -468,102 +484,187 @@ func validateUpdateVMForceResetPolicy(_ *types.Request, _ *v1beta1.Setting, newS
 	return validateVMForceResetPolicy(newSetting)
 }
 
-// chech if this backup target is updated again by controller to strip secret information
-func (v *settingValidator) isUpdatedS3BackupTarget(target *settings.BackupTarget) bool {
-	if target.Type != settings.S3BackupType || target.SecretAccessKey != "" || target.AccessKeyID != "" {
-		return false
-	}
-
-	if savedSetting, err := v.settingCache.Get(settings.BackupTargetSettingName); err != nil {
-		return false
-	} else if savedTarget, err := settings.DecodeBackupTarget(savedSetting.Value); err != nil {
-		return false
-	} else if savedTarget.Type != target.Type || savedTarget.BucketName != target.BucketName || savedTarget.BucketRegion != target.BucketRegion || savedTarget.Endpoint != target.Endpoint || savedTarget.VirtualHostedStyle != target.VirtualHostedStyle {
-		// when any of those fields is different, then it is from user input, not from internal re-config
-		return false
-	}
-
-	return true
-}
-
-// for each type of backup target, a well defined field composition is checked here
 func (v *settingValidator) validateBackupTargetFields(target *settings.BackupTarget) error {
 	switch target.Type {
 	case settings.S3BackupType:
-		if target.SecretAccessKey == "" || target.AccessKeyID == "" {
-			return werror.NewInvalidError("S3 backup target should have access key and access key id", settings.KeywordValue)
-		}
-
-		if target.BucketName == "" || target.BucketRegion == "" {
-			return werror.NewInvalidError("S3 backup target should have bucket name and region ", settings.KeywordValue)
-		}
-
+		return checkS3Fields(target)
 	case settings.NFSBackupType:
-		if target.Endpoint == "" {
-			return werror.NewInvalidError("NFS backup target should have endpoint", settings.KeywordValue)
-		}
-
-		if target.SecretAccessKey != "" || target.AccessKeyID != "" {
-			return werror.NewInvalidError("NFS backup target should not have access key or access key id", settings.KeywordValue)
-		}
-
-		if target.BucketName != "" || target.BucketRegion != "" {
-			return werror.NewInvalidError("NFS backup target should not have bucket name or region", settings.KeywordValue)
-		}
-
+		return checkNFSFields(target)
 	default:
-		// do not check target.IsDefaultBackupTarget again, direct return error
 		return werror.NewInvalidError("Invalid backup target type", settings.KeywordValue)
 	}
+}
 
+func checkS3Fields(target *settings.BackupTarget) error {
+	if target.SecretAccessKey == "" || target.AccessKeyID == "" {
+		return werror.NewInvalidError("S3 backup target should have access key and access key id", settings.KeywordValue)
+	}
+	if target.BucketName == "" || target.BucketRegion == "" {
+		return werror.NewInvalidError("S3 backup target should have bucket name and region ", settings.KeywordValue)
+	}
 	return nil
 }
 
-func (v *settingValidator) validateUpdateBackupTarget(_ *types.Request, _ *v1beta1.Setting, newSetting *v1beta1.Setting) error {
-	return v.validateBackupTarget(newSetting)
+func checkNFSFields(target *settings.BackupTarget) error {
+	if target.KopiaGCEnabled {
+		return werror.NewInvalidError("Kopia GC is supported only for S3 backup targets", settings.KeywordValue)
+	}
+	if target.Endpoint == "" {
+		return werror.NewInvalidError("NFS backup target should have endpoint", settings.KeywordValue)
+	}
+	if target.SecretAccessKey != "" || target.AccessKeyID != "" {
+		return werror.NewInvalidError("NFS backup target should not have access key or access key id", settings.KeywordValue)
+	}
+	if target.BucketName != "" || target.BucketRegion != "" {
+		return werror.NewInvalidError("NFS backup target should not have bucket name or region", settings.KeywordValue)
+	}
+	return nil
 }
 
-func validateBackupTargetHelper(setting *v1beta1.Setting) (*settings.BackupTarget, error) {
-	var target *settings.BackupTarget
+// Every user S3 update requires both AWS keys, bucket and region, including rotation.
+// Missing S3 fields are rejected.
+//
+// These tables cover Restic/Kopia repository passwords. Password input means
+// thirdPartyRepositoryPassword; both stored passwords are RESTIC_PASSWORD and
+// KOPIA_PASSWORD in the shared Secret. ID means repository ID compared with the
+// Secret's REPOSITORY_ID.
+//
+// Third-party backups enabled (S3 with thirdPartyBackupEnabled=true):
+//
+//	| User action                                      | Result                                            |
+//	| ------------------------------------------------ | ------------------------------------------------- |
+//	| Enable or update without a password              | Reject, even if the Secret already has passwords  |
+//	| Supply a password; no stored repository ID       | Save the ID and both passwords                    |
+//	| Same ID; input matches both stored passwords     | Accept and keep that password                     |
+//	| Same ID; both stored passwords are empty         | Accept and initialize both passwords              |
+//	| Same ID; input differs from a stored password    | Reject                                            |
+//	| Same ID; one password missing or pair mismatched | Reject                                            |
+//	| Different repository; supply a password          | Save the new ID and both passwords                |
+//
+// Disabling, resetting, switching to NFS, and controller masking:
+//
+//	| User/controller action                           | Result                                            |
+//	| ------------------------------------------------ | ------------------------------------------------- |
+//	| Disable third-party backups; omit password       | Clear both passwords; keep S3 target, keys and ID |
+//	| Disable third-party backups; supply any password | Reject, even if it matches the stored passwords   |
+//	| Reset the backup target to default               | Clear target credentials, ID and both passwords   |
+//	| Switch to NFS; third-party off, password empty   | Clear S3 credentials, ID and both passwords       |
+//	| Controller clears AWS keys and password input    | Allow; keep stored passwords when enabled         |
+//
+// Accepted user changes still require idle backups/restores and a reachable target.
+// Repository changes are rejected while Restic/Kopia backups refer to another target.
+// Default reset skips the connection and repository-reference checks.
+//
+// Metadata/status-only updates need no credentials. After saving credentials to the
+// Secret, the controller clears their inputs from the Setting. This cleanup requires
+// the authenticated controller and unchanged target options; it does not clear the
+// Secret's passwords for an enabled target.
+func (v *settingValidator) validateUpdateBackupTarget(
+	request *types.Request,
+	oldSetting *v1beta1.Setting,
+	newSetting *v1beta1.Setting,
+) error {
+	target, err := decodeBackupTarget(newSetting)
+	if err != nil {
+		return err
+	}
+	if oldSetting.Value == newSetting.Value && oldSetting.Default == newSetting.Default {
+		return nil
+	}
+	if isCredentialMasking(request, oldSetting, target) {
+		return nil
+	}
+	if err := v.validateBackupTarget(target); err != nil {
+		return err
+	}
+	if target == nil || target.IsDefaultBackupTarget() {
+		return nil
+	}
+	return v.validateRepositoryTransition(target)
+}
 
-	if setting.Default != "" {
-		defaultTarget, err := settings.DecodeBackupTarget(setting.Default)
-		if err != nil {
-			return nil, werror.NewInvalidError(err.Error(), settings.KeywordDefault)
-		}
-		target = defaultTarget
+func (v *settingValidator) validateRepositoryTransition(target *settings.BackupTarget) error {
+	vmBackups, err := v.vmBackupCache.List(metav1.NamespaceAll, labels.Everything())
+	if err != nil {
+		return werror.NewInternalError(fmt.Sprintf("Can't list VM backups, err: %+v", err.Error()))
 	}
 
-	if setting.Value != "" {
-		valueTarget, err := settings.DecodeBackupTarget(setting.Value)
-		if err != nil {
-			return nil, werror.NewInvalidError(err.Error(), settings.KeywordValue)
+	for _, vmBackup := range vmBackups {
+		backupType := v.vmbr.GetType(vmBackup)
+		if !backupType.IsDataMover() {
+			continue
 		}
-		target = valueTarget
+		if backuputil.IsBackupTargetSame(v.vmbr.GetBackupTarget(vmBackup), target) {
+			continue
+		}
+		return werror.NewBadRequest(fmt.Sprintf(
+			"Can't change the backup target repository while VMBackup %s/%s refers to the current repository",
+			v.vmbr.GetNamespace(vmBackup), v.vmbr.GetName(vmBackup)))
+	}
+	return nil
+}
+
+func decodeBackupTarget(setting *v1beta1.Setting) (*settings.BackupTarget, error) {
+	target, err := parseTarget(setting.Default, settings.KeywordDefault)
+	if err != nil {
+		return nil, err
+	}
+	if target.RepoPassword != "" {
+		return nil, werror.NewInvalidError("repository password must only be submitted in value", settings.KeywordDefault)
+	}
+	if setting.Value == "" {
+		return target, nil
+	}
+	return parseTarget(setting.Value, settings.KeywordValue)
+}
+
+func parseTarget(value, field string) (*settings.BackupTarget, error) {
+	target, err := settings.DecodeBackupTarget(value)
+	if err != nil {
+		return nil, werror.NewInvalidError(err.Error(), field)
 	}
 	return target, nil
 }
 
-func (v *settingValidator) validateBackupTarget(setting *v1beta1.Setting) error {
-	target, err := validateBackupTargetHelper(setting)
+func (v *settingValidator) validateBackupSetting(setting *v1beta1.Setting) error {
+	target, err := decodeBackupTarget(setting)
 	if err != nil {
 		return err
 	}
+	return v.validateBackupTarget(target)
+}
+
+func (v *settingValidator) validateBackupTarget(target *settings.BackupTarget) error {
 	if target == nil {
 		return nil
 	}
-
 	if target.RefreshIntervalInSeconds < 0 {
 		return werror.NewInvalidError("Refresh interval should be greater than or equal to 0", settings.KeywordValue)
 	}
-
-	// when target is from internal re-update, allow fast pass
-	if v.isUpdatedS3BackupTarget(target) {
+	if err := v.checkThirdPartyInput(target); err != nil {
+		return err
+	}
+	logrus.Debugf("validate backup target:%s:%s", target.Type, target.Endpoint)
+	if err := v.checkBackupIdle(); err != nil {
+		return err
+	}
+	if target.IsDefaultBackupTarget() {
 		return nil
 	}
+	if err := v.validateBackupTargetFields(target); err != nil {
+		return err
+	}
+	return v.checkTargetConnection(target)
+}
 
-	logrus.Debugf("validate backup target:%s:%s", target.Type, target.Endpoint)
+func (v *settingValidator) checkBackupIdle() error {
+	if err := v.checkBackupsIdle(); err != nil {
+		return err
+	}
+	return v.checkRestoresIdle()
+}
 
+func (v *settingValidator) checkBackupsIdle() error {
 	vmBackups, err := v.vmBackupCache.List(metav1.NamespaceAll, labels.Everything())
 	if err != nil {
 		return werror.NewInternalError(fmt.Sprintf("Can't list VM backups, err: %+v", err.Error()))
@@ -571,7 +672,10 @@ func (v *settingValidator) validateBackupTarget(setting *v1beta1.Setting) error 
 	if hasVMBackupInCreatingOrDeletingProgress(vmBackups, v.vmbr) {
 		return werror.NewBadRequest("There is VMBackup in creating or deleting progress")
 	}
+	return nil
+}
 
+func (v *settingValidator) checkRestoresIdle() error {
 	vmRestores, err := v.vmRestoreCache.List(metav1.NamespaceAll, labels.Everything())
 	if err != nil {
 		return werror.NewInternalError(fmt.Sprintf("Failed to get the VM restore objects, err: %+v", err.Error()))
@@ -579,25 +683,12 @@ func (v *settingValidator) validateBackupTarget(setting *v1beta1.Setting) error 
 	if hasVMRestoreInCreatingOrDeletingProgress(vmRestores) {
 		return werror.NewBadRequest("Can't update the backup target. There is a VM either in the process of creating or deleting")
 	}
+	return nil
+}
 
-	// It is allowed to reset the current backup target setting to the default value
-	// when it is default, the validator will skip all remaining checks
-	if target.IsDefaultBackupTarget() {
-		return nil
-	}
-
-	if err = v.validateBackupTargetFields(target); err != nil {
+func (v *settingValidator) checkTargetConnection(target *settings.BackupTarget) error {
+	if err := v.configureS3Connection(target); err != nil {
 		return err
-	}
-
-	if target.Type == settings.S3BackupType {
-		// Set OS environment variables for S3
-		os.Setenv(util.AWSAccessKey, target.AccessKeyID)
-		os.Setenv(util.AWSSecretKey, target.SecretAccessKey)
-		os.Setenv(util.AWSEndpoints, target.Endpoint)
-		if err := v.customizeTransport(); err != nil {
-			return err
-		}
 	}
 
 	// GetBackupStoreDriver tests whether the driver can List objects, so we don't need to do it again here.
@@ -608,7 +699,7 @@ func (v *settingValidator) validateBackupTarget(setting *v1beta1.Setting) error 
 	// There might be a goroutine leak if the driver doesn't end properly,
 	// Although we can pass ctx, but the underlying driver implementation doesn't support it.
 	// So we should be careful when using GetBackupStoreDriver function.
-	_, err = util.RunWithTimeoutAndResult(backuputil.ConnectBackupStoreTimeout, func(_ context.Context) (backupstore.BackupStoreDriver, error) {
+	_, err := util.RunWithTimeoutAndResult(backuputil.ConnectBackupStoreTimeout, func(_ context.Context) (backupstore.BackupStoreDriver, error) {
 		return backupstore.GetBackupStoreDriver(endpoint)
 	})
 	if err != nil {
@@ -616,6 +707,16 @@ func (v *settingValidator) validateBackupTarget(setting *v1beta1.Setting) error 
 	}
 
 	return nil
+}
+
+func (v *settingValidator) configureS3Connection(target *settings.BackupTarget) error {
+	if target.Type != settings.S3BackupType {
+		return nil
+	}
+	os.Setenv(util.AWSAccessKey, target.AccessKeyID)
+	os.Setenv(util.AWSSecretKey, target.SecretAccessKey)
+	os.Setenv(util.AWSEndpoints, target.Endpoint)
+	return v.customizeTransport()
 }
 
 // customizeTransport sets HTTP proxy and trusted CAs in the default HTTP transport.
@@ -1316,6 +1417,10 @@ func (v *settingValidator) validateUpdateStorageNetwork(_ *types.Request, oldSet
 		))
 	}
 
+	if err := v.checkStorageNetworkNotLockedByRWX(oldSetting, newSetting); err != nil {
+		return err
+	}
+
 	var (
 		config *networkutil.Config
 		err    error
@@ -1394,6 +1499,10 @@ func (v *settingValidator) validateUpdateRWXNetwork(request *types.Request, oldS
 	}
 
 	if err := v.checkRWXNotInProgress(oldSetting, newSetting); err != nil {
+		return err
+	}
+
+	if err := checkRWXNetworkNotLocked(oldSetting, newSetting); err != nil {
 		return err
 	}
 
@@ -1476,6 +1585,13 @@ func (v *settingValidator) validateRWXNetworkHelper(setting *v1beta1.Setting) er
 		return werror.NewInvalidError(fmt.Sprintf("invalid JSON for %s: %v", settings.RWXNetworkSettingName, err), settings.KeywordValue)
 	}
 
+	if err := v.checkRWXNetwork(&rwxConfig); err != nil {
+		return err
+	}
+	return v.checkRWXReservedRanges(&rwxConfig)
+}
+
+func (v *settingValidator) checkRWXNetwork(rwxConfig *settings.RWXNetworkConfig) error {
 	if rwxConfig.Network == nil {
 		return nil
 	}
@@ -1668,38 +1784,10 @@ func (v *settingValidator) getSystemVolumes() (map[string]struct{}, error) {
 	return systemVolumes, nil
 }
 
-func (v *settingValidator) getVClusterVolumes() (map[string]struct{}, error) {
-	sets := labels.Set{
-		util.LabelAppNameKey: util.LabelVClusterAppNameValue,
-	}
-
-	pvcs, err := v.pvcCache.List(util.VClusterNamespace, sets.AsSelector())
-	if err != nil {
-		return nil, err
-	}
-
-	vClusterVolumes := make(map[string]struct{})
-	for _, pvc := range pvcs {
-		if pvc.Spec.VolumeName == "" {
-			continue
-		}
-		logrus.Debugf("Get vCluster volume %v", pvc.Spec.VolumeName)
-		vClusterVolumes[pvc.Spec.VolumeName] = struct{}{}
-	}
-
-	return vClusterVolumes, nil
-}
-
 func (v *settingValidator) checkOnlineVolume() error {
 	systemVolumes, err := v.getSystemVolumes()
 	if err != nil {
 		logrus.Errorf("getSystemVolumes err %v", err)
-		return err
-	}
-
-	vClusterVolumes, err := v.getVClusterVolumes()
-	if err != nil {
-		logrus.Errorf("getVClusterVolumes err %v", err)
 		return err
 	}
 
@@ -1716,9 +1804,7 @@ func (v *settingValidator) checkOnlineVolume() error {
 		if volume.Status.State == lhv1beta2.VolumeStateDetached {
 			continue
 		}
-		if _, found := vClusterVolumes[volume.Name]; found {
-			return fmt.Errorf("please stop vcluster before configuring the storage-network setting")
-		}
+
 		logrus.Errorf("volume %v in state %v", volume.Name, volume.Status.State)
 		return fmt.Errorf("please stop all workloads before configuring the storage-network setting")
 	}
@@ -2079,6 +2165,14 @@ func (v *settingValidator) checkNetworkRangeValidV6(config *networkutil.Config) 
 }
 
 func (v *settingValidator) checkStorageNetworkRangeValid(config *networkutil.Config) error {
+	isShared, err := util.IsShareStorageNetwork(v.settingCache)
+	if err != nil {
+		return werror.NewInternalError(err.Error())
+	}
+	return v.checkStorageNetworkCapacity(config, isShared)
+}
+
+func (v *settingValidator) checkStorageNetworkCapacity(config *networkutil.Config, carriesRWX bool) error {
 	lhnodes, err := v.lhNodeCache.List(metav1.NamespaceAll, labels.Everything())
 	if err != nil {
 		return werror.NewInternalError(err.Error())
@@ -2094,11 +2188,7 @@ func (v *settingValidator) checkStorageNetworkRangeValid(config *networkutil.Con
 
 	// In shared mode the storage network also carries RWX traffic, so add
 	// 1 IP per non-witness node for the longhorn-csi-plugin DaemonSet.
-	isShared, err := util.IsShareStorageNetwork(v.settingCache)
-	if err != nil {
-		return werror.NewInternalError(err.Error())
-	}
-	if isShared {
+	if carriesRWX {
 		nonWitnessCount, err := v.countNonWitnessNodes()
 		if err != nil {
 			return err
@@ -2837,4 +2927,225 @@ func validateTraefikDefaultTLSOptions(setting *v1beta1.Setting) error {
 
 func validateTraefikDefaultTLSOptionsUpdate(_ *types.Request, _ *v1beta1.Setting, newSetting *v1beta1.Setting) error {
 	return validateTraefikDefaultTLSOptions(newSetting)
+}
+
+// checkRWXReservedRanges validates hostIPRange and vipRange against the network that
+// carries RWX traffic, which is the storage network in share mode.
+func (v *settingValidator) checkRWXReservedRanges(rwxConfig *settings.RWXNetworkConfig) error {
+	hostRange, vipRange := rwxConfig.HostIPRange, rwxConfig.VIPRange
+	if hostRange == "" && vipRange == "" {
+		return nil
+	}
+	if hostRange == "" || vipRange == "" {
+		return werror.NewInvalidError("hostIPRange and vipRange must be set together", settings.KeywordValue)
+	}
+
+	source, err := v.rwxSourceNetwork(rwxConfig)
+	if err != nil {
+		return err
+	}
+	if err := v.validateRWXReservedRanges(source, hostRange, vipRange); err != nil {
+		return werror.NewInvalidError(err.Error(), settings.KeywordValue)
+	}
+
+	reserved := withExcludes(source, hostRange, vipRange)
+	if err := v.checkRWXCapacity(reserved, rwxConfig.ShareStorageNetwork); err != nil {
+		return werror.NewInvalidError(err.Error(), settings.KeywordValue)
+	}
+	return nil
+}
+
+func (v *settingValidator) rwxSourceNetwork(rwxConfig *settings.RWXNetworkConfig) (*networkutil.Config, error) {
+	source := rwxConfig.Network
+	if rwxConfig.ShareStorageNetwork {
+		var err error
+		source, err = v.getNetworkConfig(settings.StorageNetworkName)
+		if err != nil {
+			return nil, werror.NewInternalError(err.Error())
+		}
+	}
+	if source == nil || source.Range == "" {
+		return nil, werror.NewInvalidError("hostIPRange and vipRange require a dedicated network or share-storage-network", settings.KeywordValue)
+	}
+	return source, nil
+}
+
+func (v *settingValidator) checkRWXCapacity(config *networkutil.Config, shareStorage bool) error {
+	if shareStorage {
+		return v.checkStorageNetworkCapacity(config, true)
+	}
+	return v.checkRWXNetworkRangeValid(config)
+}
+
+// checkStorageNetworkNotLockedByRWX rejects storage network changes while rwx-network
+// shares it with hostIPRange and vipRange set, as the RWX host network is built on it.
+func (v *settingValidator) checkStorageNetworkNotLockedByRWX(oldSetting, newSetting *v1beta1.Setting) error {
+	rwxSetting, err := v.settingCache.Get(settings.RWXNetworkSettingName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return werror.NewInternalError(err.Error())
+	}
+	rwxConfig, err := settings.DecodeConfig[settings.RWXNetworkConfig](rwxSetting.EffectiveValue())
+	if err != nil {
+		return werror.NewInternalError(err.Error())
+	}
+	if !rwxConfig.ShareStorageNetwork || !rwxReservedRangesSet(rwxConfig) {
+		return nil
+	}
+
+	oldConfig, oldErr := settings.DecodeConfig[networkutil.Config](oldSetting.EffectiveValue())
+	newConfig, newErr := settings.DecodeConfig[networkutil.Config](newSetting.EffectiveValue())
+	if oldErr == nil && newErr == nil && reflect.DeepEqual(oldConfig, newConfig) {
+		return nil
+	}
+	return werror.NewInvalidError(fmt.Sprintf("%s cannot be changed while %s shares it with hostIPRange and vipRange set, remove them from %s first",
+		settings.StorageNetworkName, settings.RWXNetworkSettingName, settings.RWXNetworkSettingName), settings.KeywordValue)
+}
+
+// checkRWXNetworkNotLocked rejects rwx-network changes while hostIPRange and vipRange are
+// set, other than removing them, so the RWX host network is never rebuilt in place.
+func checkRWXNetworkNotLocked(oldSetting, newSetting *v1beta1.Setting) error {
+	oldConfig, err := settings.DecodeConfig[settings.RWXNetworkConfig](oldSetting.EffectiveValue())
+	if err != nil || !rwxReservedRangesSet(oldConfig) {
+		return nil
+	}
+	newConfig, err := settings.DecodeConfig[settings.RWXNetworkConfig](newSetting.EffectiveValue())
+	if err != nil || !rwxReservedRangesSet(newConfig) || reflect.DeepEqual(oldConfig, newConfig) {
+		return nil
+	}
+	return werror.NewInvalidError(fmt.Sprintf("%s cannot be changed while hostIPRange and vipRange are set, remove them first",
+		settings.RWXNetworkSettingName), settings.KeywordValue)
+}
+
+func rwxReservedRangesSet(rwxConfig *settings.RWXNetworkConfig) bool {
+	return rwxConfig.HostIPRange != "" || rwxConfig.VIPRange != ""
+}
+
+func (v *settingValidator) validateRWXReservedRanges(config *networkutil.Config, hostIPRange, vipRange string) error {
+	subnet, err := netip.ParsePrefix(config.Range)
+	if err != nil {
+		return fmt.Errorf("invalid range %q: %w", config.Range, err)
+	}
+	subnet = subnet.Masked()
+
+	hostPrefix, err := parseRWXRange("hostIPRange", hostIPRange, config, subnet)
+	if err != nil {
+		return err
+	}
+	vipPrefix, err := parseRWXRange("vipRange", vipRange, config, subnet)
+	if err != nil {
+		return err
+	}
+	if hostPrefix.Overlaps(vipPrefix) {
+		return fmt.Errorf("hostIPRange %s overlaps vipRange %s", hostIPRange, vipRange)
+	}
+	if err := v.checkRWXHosts(config, hostIPRange, hostPrefix); err != nil {
+		return err
+	}
+	return v.checkRangesNotAllocated(config.Range, hostPrefix, vipPrefix)
+}
+
+func parseRWXRange(name, value string, config *networkutil.Config, subnet netip.Prefix) (netip.Prefix, error) {
+	broadcast := lastAddr(subnet)
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid %s %q: %w", name, value, err)
+	}
+	if !prefix.Addr().Is4() {
+		return netip.Prefix{}, fmt.Errorf("%s %s must be an IPv4 CIDR", name, value)
+	}
+	if prefix != prefix.Masked() {
+		return netip.Prefix{}, fmt.Errorf("%s should be subnet CIDR %v", name, prefix.Masked())
+	}
+	if prefix.Bits() < subnet.Bits() || !subnet.Contains(prefix.Addr()) {
+		return netip.Prefix{}, fmt.Errorf("%s %s is not within range %s", name, value, config.Range)
+	}
+	if prefix.Contains(subnet.Addr()) || prefix.Contains(broadcast) {
+		return netip.Prefix{}, fmt.Errorf("%s %s must not include the network or broadcast address of %s", name, value, config.Range)
+	}
+	for _, exclude := range config.Exclude {
+		excludePrefix, err := netip.ParsePrefix(exclude)
+		if err == nil && prefix.Overlaps(excludePrefix) {
+			return netip.Prefix{}, fmt.Errorf("%s %s overlaps exclude entry %s", name, value, exclude)
+		}
+	}
+	return prefix, nil
+}
+
+func (v *settingValidator) checkRWXHosts(config *networkutil.Config, hostRange string, host netip.Prefix) error {
+	// The hosts join the network through a VLAN sub-interface, which HostNetworkConfig
+	// only creates for VLAN IDs from 1.
+	if config.Vlan == 0 {
+		return fmt.Errorf("hostIPRange and vipRange require a VLAN ID (1-4094), got %d", config.Vlan)
+	}
+	if err := utils.IsHostNetworkIntfNameValid(config.ClusterNetwork, config.Vlan); err != nil {
+		return err
+	}
+	nonWitnessCount, err := v.countNonWitnessNodes()
+	if err != nil {
+		return err
+	}
+	if hostCount := 1 << (32 - host.Bits()); hostCount < nonWitnessCount {
+		return fmt.Errorf("hostIPRange %s has %d addresses, fewer than the %d non-witness nodes", hostRange, hostCount, nonWitnessCount)
+	}
+	return v.checkForeignHostNetworkConfig(config.ClusterNetwork, config.Vlan)
+}
+
+func (v *settingValidator) checkForeignHostNetworkConfig(clusterNetwork string, vlan uint16) error {
+	hncs, err := v.hncCache.List(labels.Everything())
+	if err != nil {
+		return err
+	}
+	for _, hnc := range hncs {
+		if hnc.DeletionTimestamp != nil || hnc.Labels[util.RWXNetworkManagedLabel] == "true" {
+			continue
+		}
+		if hnc.Name == rwxnetwork.HostNetworkConfigName {
+			return fmt.Errorf("HostNetworkConfig %s is reserved for %s but is not managed by Harvester", hnc.Name, settings.RWXNetworkSettingName)
+		}
+		if hnc.Spec.ClusterNetwork == clusterNetwork && hnc.Spec.VlanID == vlan {
+			return fmt.Errorf("HostNetworkConfig %s already configures cluster network %s with VLAN %d", hnc.Name, clusterNetwork, vlan)
+		}
+	}
+	return nil
+}
+
+func (v *settingValidator) checkRangesNotAllocated(subnet string, prefixes ...netip.Prefix) error {
+	poolName, err := networkutil.WhereaboutsIPPoolName(subnet)
+	if err != nil {
+		return err
+	}
+	pool, err := v.ipPoolCache.Get(util.KubeSystemNamespace, poolName)
+	if apierrors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+
+	allocations, err := networkutil.IPPoolAllocations(pool)
+	if err != nil {
+		return err
+	}
+	for addr := range allocations {
+		for _, prefix := range prefixes {
+			if prefix.Contains(addr) {
+				return fmt.Errorf("address %s in %s is already allocated by Whereabouts", addr, prefix)
+			}
+		}
+	}
+	return nil
+}
+
+func withExcludes(config *networkutil.Config, excludes ...string) *networkutil.Config {
+	c := *config
+	c.Exclude = append(slices.Clone(config.Exclude), excludes...)
+	return &c
+}
+
+func lastAddr(prefix netip.Prefix) netip.Addr {
+	b := prefix.Addr().As4()
+	binary.BigEndian.PutUint32(b[:], binary.BigEndian.Uint32(b[:])|(uint32(1)<<(32-prefix.Bits())-1))
+	return netip.AddrFrom4(b)
 }

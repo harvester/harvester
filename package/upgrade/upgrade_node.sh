@@ -243,15 +243,19 @@ check_migrations_phase() {
 
       echo "found virtual machine migration. phase:${migration_phase}, node:${HARVESTER_UPGRADE_NODE_NAME}, ns: ${vmi_namespace}, vm:${vmi_name}, vmim:${vmim}"
 
-      # if the warning events confirmed a migration failure, shutdown this vm
       if [ "${migration_phase}" = "Failed" ]; then
         warnings=$(kubectl -n "${vmi_namespace}" events --for=virtualmachineinstancemigration/"${vmim}" --types=warning -ojsonpath='{.items[*].reason}' 2>/dev/null)
-        if [ ! -z "${warnings}" ]; then
-          if echo "${warnings}" | grep -i -q "failedmigration"; then
-            failure_reason=$(kubectl -n "${vmi_namespace}" get vmim "${vmim}" -ojsonpath='{.status.migrationState.failureReason}' 2>/dev/null)
-            echo "shutting down virtual machine ${vmi_namespace}/${vmi_name} due to failed migration. vmim: ${vmi_namespace}/${vmim}, warnings: ${warnings}, failure reason: ${failure_reason}"
-            virtctl -n "${vmi_namespace}" stop "${vmi_name}" || true # don't fail upgrade if virtctl failed
-          fi
+        failure_reason=$(kubectl -n "${vmi_namespace}" get vmim "${vmim}" -ojsonpath='{.status.migrationState.failureReason}' 2>/dev/null)
+
+        # shutdown this vm only if it's enabled and the warning events confirmed a migration failure
+        if [ "${HARVESTER_SHUTDOWN_VM_ON_MIGRATION_FAILURE}" = "true" ] && echo "${warnings}" | grep -i -q "failedmigration"; then
+          echo "shutting down virtual machine ${vmi_namespace}/${vmi_name} due to failed migration. vmim: ${vmi_namespace}/${vmim}, warnings: ${warnings}, failure reason: ${failure_reason}"
+          virtctl -n "${vmi_namespace}" stop "${vmi_name}" || true # don't fail upgrade if virtctl failed
+        else
+          # always log the failure, as the warning events might have expired.
+          # kubevirt keeps retrying the evacuation, the upgrade waits until the vm is migrated or stopped
+          echo "virtual machine ${vmi_namespace}/${vmi_name} failed to migrate, waiting for the migration to be retried. vmim: ${vmi_namespace}/${vmim}, warnings: ${warnings}, failure reason: ${failure_reason}, shutdownVMOnMigrationFailure: ${HARVESTER_SHUTDOWN_VM_ON_MIGRATION_FAILURE}"
+          echo "to continue the upgrade, fix the migration failure or stop the virtual machine manually"
         fi
       fi
     done
@@ -481,6 +485,63 @@ stages:
     initramfs:
         - commands:
             - rm -f /var/lib/kubelet/cpu_manager_state
+EOF
+}
+
+# Keep the install-time IP family choice across upgrades. Clusters installed
+# before dual-stack was selectable have no install.ipfamilies in harvester.config
+# and are IPv4-only, but their /oem/90_custom.yaml may carry a zz-harvester-enable-ipv6.conf
+# sysctl drop-in that enables IPv6 in the kernel. Override it so these nodes stay
+# IPv4-only. When install.ipfamilies lists IPv6, the existing setting is kept.
+set_oem_ipv6_sysctl() {
+  local config_file="${HOST_DIR}/oem/harvester.config"
+  local override_file="${HOST_DIR}/oem/91_ipv6_sysctl.yaml"
+
+  if [ -z "$UPGRADE_PREVIOUS_VERSION" ]; then
+    detect_upgrade
+  fi
+
+  # Only v1.9.x installers wrote the IPv6-enabling drop-in unconditionally.
+  if [[ ! "$UPGRADE_PREVIOUS_VERSION" =~ ^v1\.9\.[0-9]$ ]]; then
+    echo "version: $UPGRADE_PREVIOUS_VERSION does not require updating the IPv6 sysctl settings"
+    return
+  fi
+
+  # Only disable IPv6 when harvester.config was read successfully. If it is
+  # missing or unparsable we cannot tell whether this is a dual-stack node, so
+  # leave everything as it is, including any override written by an earlier
+  # upgrade, rather than flipping IPv6 at next boot.
+  local families
+  if [ ! -f "$config_file" ] || ! families=$(yq '(.install.ipfamilies // [])[]' "$config_file" 2>/dev/null); then
+    echo "Cannot read install.ipfamilies from $config_file, keep the existing IPv6 sysctl settings"
+    return
+  fi
+
+  if echo "$families" | grep -qx "IPv6"; then
+    echo "IPv6 is enabled in harvester.config, keep the existing IPv6 sysctl settings"
+    rm -f "$override_file"
+    return
+  fi
+
+  echo "IPv6 is not enabled in harvester.config, keep the node IPv4-only"
+  cat > "$override_file" << EOF
+name: Keep IPv6 disabled for IPv4-only install
+stages:
+    initramfs:
+        - files:
+            - path: /etc/sysctl.d/zz-harvester-enable-ipv6.conf
+              permissions: 0644
+              owner: 0
+              group: 0
+              content: |
+                # Written by harvester upgrade (IPv4-only install)
+                net.ipv6.conf.all.disable_ipv6 = 1
+                net.ipv6.conf.default.disable_ipv6 = 1
+                net.ipv6.conf.lo.disable_ipv6 = 1
+          sysctl:
+            net.ipv6.conf.all.disable_ipv6: "1"
+            net.ipv6.conf.default.disable_ipv6: "1"
+            net.ipv6.conf.lo.disable_ipv6: "1"
 EOF
 }
 
@@ -847,6 +908,7 @@ command_post_drain() {
   set_reserved_resource
   set_rke2_device_permissions
   set_oem_cleanup_kubelet
+  set_oem_ipv6_sysctl
   # A post-drain signal from Rancher doesn't mean RKE2 agent/server is already patched and restarted
   # Let's wait until the RKE2 settled.
   wait_rke2_upgrade
@@ -889,6 +951,7 @@ command_single_node_upgrade() {
   set_reserved_resource
   set_rke2_device_permissions
   set_oem_cleanup_kubelet
+  set_oem_ipv6_sysctl
 
   # switch ingress
   switch_ingress

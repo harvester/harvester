@@ -21,15 +21,23 @@ const (
 )
 
 type BackupTarget struct {
-	Type                     TargetType `json:"type"`
-	Endpoint                 string     `json:"endpoint"`
-	AccessKeyID              string     `json:"accessKeyId"`
-	SecretAccessKey          string     `json:"secretAccessKey"`
-	BucketName               string     `json:"bucketName"`
-	BucketRegion             string     `json:"bucketRegion"`
-	Cert                     string     `json:"cert"`
-	VirtualHostedStyle       bool       `json:"virtualHostedStyle"`
-	RefreshIntervalInSeconds int64      `json:"refreshIntervalInSeconds"`
+	Type               TargetType `json:"type"`
+	Endpoint           string     `json:"endpoint"`
+	AccessKeyID        string     `json:"accessKeyId"`
+	SecretAccessKey    string     `json:"secretAccessKey"`
+	BucketName         string     `json:"bucketName"`
+	BucketRegion       string     `json:"bucketRegion"`
+	Cert               string     `json:"cert"`
+	VirtualHostedStyle bool       `json:"virtualHostedStyle"`
+	// ThirdPartyBackupEnabled allows creating Restic and Kopia VM backups.
+	// It is disabled by default; snapshot and Longhorn backups are unaffected.
+	ThirdPartyBackupEnabled bool `json:"thirdPartyBackupEnabled"`
+	// RepoPassword is shared by Restic and Kopia and cleared after Secret synchronization.
+	RepoPassword string `json:"thirdPartyRepositoryPassword,omitempty"`
+	// KopiaGCEnabled enables the controller-managed quick and full Kopia
+	// repository maintenance CronJobs for an S3 backup target.
+	KopiaGCEnabled           bool  `json:"kopiaGCEnabled"`
+	RefreshIntervalInSeconds int64 `json:"refreshIntervalInSeconds"`
 }
 
 type VMForceResetPolicy struct {
@@ -54,7 +62,7 @@ func DecodeBackupTarget(value string) (*BackupTarget, error) {
 
 	if value != "" {
 		if err := json.Unmarshal([]byte(value), target); err != nil {
-			return nil, fmt.Errorf("unmarshal failed, error: %w, value: %s", err, value)
+			return nil, fmt.Errorf("invalid backup target: %w", err)
 		}
 	}
 
@@ -323,6 +331,9 @@ type UpgradeConfig struct {
 	PreloadOption ImagePreloadOption `json:"imagePreloadOption,omitempty"`
 	// set true to restore vm to the pre-upgrade state
 	RestoreVM bool `json:"restoreVM,omitempty"`
+	// set true to shut down a vm whose live migration failed while its node is being drained for upgrade.
+	// the value is saved on the upgrade before nodes start upgrading, changing it afterwards has no effect on that upgrade.
+	ShutdownVMOnMigrationFailure bool `json:"shutdownVMOnMigrationFailure,omitempty"`
 	// LogReadyTimeout is the time in minutes to wait for LogReady condition to be set True or False.
 	LogReadyTimeout string `json:"logReadyTimeout,omitempty"`
 	// Options for specifying nodes to pause when entering the pre-draining state
@@ -444,6 +455,10 @@ func GetClusterRegistrationURLSetting(setting *harvesterv1.Setting) *ClusterRegi
 type RWXNetworkConfig struct {
 	ShareStorageNetwork bool                `json:"share-storage-network"`
 	Network             *networkutil.Config `json:"network,omitempty"`
+	// HostIPRange and VIPRange are CIDRs inside the RWX network range, reserved for
+	// the Harvester hosts and the Share Manager VIPs respectively.
+	HostIPRange string `json:"hostIPRange,omitempty"`
+	VIPRange    string `json:"vipRange,omitempty"`
 }
 
 func GetRWXNetworkConfig(setting *harvesterv1.Setting) (*RWXNetworkConfig, error) {
