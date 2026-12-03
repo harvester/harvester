@@ -87,8 +87,12 @@ links, with no switch to oversubscribe.
   that reaches every node and the outside world, which a mesh is not. A HostNetworkConfig is blocked
   for a similar reason: its use cases (reaching external storage, a backup target or a gateway, DHCP
   from an upstream server) need a segment that leaves the cluster, and on a mesh each node only
-  reaches its direct neighbors, with no DHCP server and no gateway. Node-to-node host traffic would
-  work in static mode, so this can be relaxed later if a use case appears.
+  reaches its direct neighbors, with no DHCP server and no gateway. The one exception is the
+  HostNetworkConfig that Harvester creates for the `rwx-network` setting (labeled
+  `rwx-network.settings.harvesterhci.io/managed=true`): it gives each node a static IP to reach the
+  Longhorn share-manager pods, and that traffic stays between direct neighbors. User-created
+  HostNetworkConfigs stay blocked; the label is protected by the webhook, so it can't be used to
+  bypass the check.
 - The management network on the mesh.
 - **Meshes of more than 3 data nodes.** A full mesh of N nodes needs N−1 NICs per node and
   N(N−1)/2 cables: 3 NICs and 6 cables at 4 nodes, 4 NICs and 10 cables at 5 nodes. Cabling and
@@ -325,8 +329,8 @@ users need it (see [Non-goals](#non-goals)).
   mode. Mixed modes are therefore never configured on the nodes, even if both requests were
   admitted.
 - an isolated cluster network only carries the storage, RWX and VM migration networks. Other NADs
-  and HostNetworkConfigs are denied. A cluster network cannot become isolated while such objects
-  use it.
+  and HostNetworkConfigs are denied, except the RWX-managed HostNetworkConfig, which is part of the
+  RWX network. A cluster network cannot become isolated while such objects use it.
 
 #### How traffic finds the right cable (no routes)
 
@@ -472,7 +476,7 @@ Integration (3 nodes with a direct-cabled mesh):
    each cable of the engine node and 0 on the third cable.
 3. RWX network and VM migration network on the mesh. Migration traffic uses the direct cable
    between source and target.
-4. Guardrails: a VM network NAD, a HostNetworkConfig, a bond VlanConfig on the same cluster network,
+4. Guardrails: a VM network NAD, a user-created HostNetworkConfig (the RWX-managed one is allowed), a bond VlanConfig on the same cluster network,
    isolated mode on `mgmt`, an isolated VlanConfig with one or three peer links, peer links with
    different NIC counts, a per-peer bond in `balance-rr` or `broadcast`, and an isolated VlanConfig
    that selects a fourth data node are all denied.
