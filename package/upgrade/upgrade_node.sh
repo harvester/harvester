@@ -754,6 +754,9 @@ upgrade_os() {
   fi
   echo "Current server flavor: $current_server_flavor, repo server flavor: $REPO_SERVER_FLAVOR"
 
+  # Run before the skip check below, so nodes that skip the OS upgrade are fixed too.
+  fix_oem_multipath_permissions
+
   if [ "$REPO_OS_PRETTY_NAME" = "$CURRENT_OS_VERSION" ] && [ "$REPO_SERVER_FLAVOR" = "$current_server_flavor" ]; then
     echo "Skip upgrading OS. The OS version is already \"$CURRENT_OS_VERSION\" ($current_server_flavor)."
     return
@@ -850,8 +853,6 @@ EOF
       chroot $HOST_DIR grub2-editenv /oem/grubenv set third_party_kernel_args="${thirdPartyArgs}"
     fi
   fi
-
-  fix_oem_multipath_permissions
 
     # add cloud-init directive to disable multipathing for longhorn as default behaviour
   cat > ${HOST_DIR}/oem/99_disable_lh_multipathd.yaml << EOF
