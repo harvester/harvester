@@ -153,11 +153,12 @@ between two nodes, say A and B, is gone until the cable is replaced.
   `healthy`. The cluster then runs with reduced placement freedom (A and B cannot exchange storage
   traffic) until the cable is replaced. The docs will describe this procedure and recommend an
   alert on mesh link state.
-- **The 4-NIC layout avoids all of this:** with two cables per peer grouped as a per-peer bond,
-  one dead cable leaves the A–B bond up on its second cable. Volumes stay `healthy`, migrations
-  between A and B work at half bandwidth, and the LinkMonitor shows the failed NIC. Only losing
-  both cables of a pair behaves as described above
-  (see [Multiple cables per node pair](#multiple-cables-per-node-pair-four-nics-per-node)).
+- **The 4-NIC layout avoids all of this:** with two cables per peer grouped as a per-peer `802.3ad`
+  bond, one dead cable leaves the A–B bond up on its second cable. Volumes stay `healthy`,
+  migrations between A and B work at half bandwidth, and the LinkMonitor shows the failed NIC. Only
+  losing both cables of a pair behaves as described above. With an `active-backup` per-peer bond
+  this holds only when both ends of the cable lose carrier; a one-sided failure can still cut the
+  pair (see [Multiple cables per node pair](#multiple-cables-per-node-pair-four-nics-per-node)).
 
 ### User Experience In Detail
 
@@ -367,9 +368,13 @@ With one cable per node pair (two NICs per node in a 3-node cluster):
   on a single cable failure. The docs will recommend 3 replicas on a mesh.
 - **Scale:** isolated mode is supported on exactly 3 data nodes (see [Non-goals](#non-goals)).
   Replacing a node is supported: the new node gets the same cables and NIC names.
-- **4 NICs per node:** a single cable or NIC failure only takes one slave out of a per-peer bond.
-  The pair stays connected at half bandwidth, volumes stay `healthy`, and no rebuild is needed.
-  Losing both cables of a pair behaves like the one-cable failure above. A node failure degrades
+- **4 NICs per node:** with `802.3ad` per-peer bonds, a single cable or NIC failure, including a
+  one-sided one, only takes one slave out of a per-peer bond. The pair stays connected at half
+  bandwidth, volumes stay `healthy`, and no rebuild is needed. With `active-backup` per-peer bonds
+  the same is true only when both ends lose carrier; a one-sided failure can leave the two ends on
+  different cables, which behaves like the one-cable failure above (see
+  [Multiple cables per node pair](#multiple-cables-per-node-pair-four-nics-per-node)). Losing both
+  cables of a pair behaves like the one-cable failure above. A node failure degrades
   volumes as it does today, since redundancy against node loss still comes from Longhorn.
 - **Two nodes and a witness:** a witness node runs no Longhorn replicas, instance managers or VMs,
   and the storage network checks already skip witness nodes. The storage network then only connects
@@ -400,6 +405,15 @@ relaying between peers.
   reports it.
 - **`active-backup`** is allowed for NICs or drivers without LACP support. It detects carrier loss
   only, because ARP monitoring needs an IP address on the bond, which the bridge port does not have.
+  **Limitation:** on a one-sided failure (one end of a cable down, the far end keeps carrier), the
+  end that lost carrier fails over to the second cable, while the far end keeps the failed cable
+  active and keeps transmitting on it. Traffic in that direction is lost, and the pair behaves like
+  a single dead cable: volumes whose engine runs on either node degrade, and migrations between the
+  two nodes fail, until the far end is fixed or its failed NIC is set down. The healthy-volume and
+  working-migration guarantees for the 4-NIC layout therefore apply to `802.3ad` per-peer bonds
+  only. With `active-backup`, they hold only for failures that drop carrier on both ends, such as
+  an unplugged or cut cable. It is still allowed, because it is the schema default and some NICs
+  have no LACP support, and the docs will state this limitation.
 - **Hashing:** the kernel default `xmit_hash_policy` is `layer2`, which hashes only the MAC
   addresses. Each node has few storage endpoints (one instance manager pod per data engine), so
   `layer2` would put almost all traffic to a peer on one cable. The agent therefore sets
@@ -477,8 +491,15 @@ Integration (3 nodes with a direct-cabled mesh):
     cable during a VM write: no guest I/O error, no volume degrades, the LinkMonitor shows the NIC
     `down`, and the bond keeps the pair connected. Pull both cables of a pair: same behavior as
     case 5. Miswire one peer link (its two cables to different nodes): the bond reports two
-    partners and only one active link.
+    partners and only one active link. These checks, and a one-sided failure (`ip link set down`
+    on one end only), use `802.3ad` per-peer bonds, the mode the UI writes. With a one-sided failure,
+    LACP takes the link out of the bond on both ends and no volume degrades.
 11. Switch an isolated cluster network from 2 to 4 NICs per node with the documented procedure.
+12. 4-NIC layout with `active-backup` per-peer bonds (the schema default): pull one cable during a
+    VM write, and the bond fails over with no degraded volume. Set one end of the active cable down
+    with `ip link set down`, and check the documented limitation: the pair loses traffic in one
+    direction and behaves like case 5, and setting the far end's NIC down restores the pair on the
+    second cable.
 
 ### Upgrade strategy
 
@@ -503,12 +524,22 @@ Integration (3 nodes with a direct-cabled mesh):
   broadcast bonds share no cable and A and B cannot reach each other. The docs will tell users to
   record the cable-to-NIC mapping before the change, and to check that every kept NIC has carrier.
 - Before replacing the controller, wait until the new agent has applied the change on every
-  affected node: the per-peer bonds (`<cn>-p0`, `<cn>-p1`) are gone, every kept NIC is a slave of
-  `<cn>-bo`, and the VlanStatus of every node is ready. An older agent does not know the per-peer
-  bonds, so it cannot release a NIC that one of them still holds. Then downgrade, check that the
-  storage network range is reachable between every pair of nodes (for example with a test volume
-  with 3 replicas that becomes `healthy`), and set the cleared settings again. All of this will be
-  documented.
+  affected node. An older agent does not know the per-peer bonds, so it cannot release a NIC that
+  one of them still holds. The completion check depends on the path:
+  - **Isolated VlanConfigs removed:** the VlanConfigs and their VlanStatuses are gone, the per-peer
+    bonds (`<cn>-p0`, `<cn>-p1`) and the cluster network bridge are gone from every affected node,
+    the mesh NICs are no longer enslaved to anything, and the cluster network has no
+    `network.harvesterhci.io/uplink-mode` label.
+  - **Switched to a broadcast bond:** the per-peer bonds are gone, every kept NIC is a slave of
+    `<cn>-bo`, and the VlanStatus of every node is ready.
+- Then downgrade. On the broadcast-bond path, set the cleared settings again first, and wait until
+  they are applied (for `storage-network`, the instance managers restart with an interface in the
+  storage network range). Only then check that the storage network range is reachable between every
+  pair of nodes, for example with a test volume with 3 replicas that becomes `healthy`. A volume
+  created before the settings are restored would use the management network and prove nothing
+  about the mesh. Restart the workloads after this check. On the removal path there is no mesh
+  network to verify: the cleared settings stay cleared until the mesh is configured again, or are
+  pointed at another cluster network. All of this will be documented.
 - Users who run a broadcast bond on a mesh today can switch to isolated mode with the existing
   "change a storage network VlanConfig" procedure (VMs stopped).
 
