@@ -846,8 +846,7 @@ func addDiskPanel(c *Console) error {
 
 	// Keybindings
 	diskV.KeyBindings = map[gocui.Key]func(*gocui.Gui, *gocui.View) error{
-		gocui.KeyEnter:     diskConfirm,
-		gocui.KeyArrowDown: diskConfirm,
+		gocui.KeyEnter: diskConfirm,
 		gocui.KeyArrowUp: func(g *gocui.Gui, v *gocui.View) error {
 			if err := updateValidatorMessage(""); err != nil {
 				return err
