@@ -57,15 +57,26 @@ prepare_bios_boot() {
     local out_dir=$3
 
     mkdir -p "${out_dir}" "${extract_dir}/boot/grub2" "${extract_dir}/boot/x86_64/loader"
-    docker run --rm --user "$(id -u):$(id -g)" -v "${out_dir}:/out" --entrypoint /bin/sh "${os_image}" -c '
+    # The build may run inside a container that talks to the host Docker daemon,
+    # where a bind mount would resolve on the daemon host. Generate the files in
+    # a container and copy them out with docker cp instead.
+    local cid
+    cid=$(docker create --entrypoint /bin/sh "${os_image}" -c '
         set -e
+        mkdir -p /out
         grub2-mkimage -O i386-pc-eltorito -d /usr/share/grub2/i386-pc \
             -p /boot/grub2 -o /out/eltorito.img \
             biosdisk iso9660 part_msdos part_gpt fat search search_fs_file search_label \
             normal configfile linux echo test all_video gfxterm font
         cp /usr/share/grub2/i386-pc/boot_hybrid.img /out/boot_hybrid.img
         cp -r /usr/share/grub2/i386-pc /out/i386-pc
-    '
+    ')
+    if ! docker start -a "${cid}" || ! docker cp "${cid}:/out/." "${out_dir}/"; then
+        docker rm -f "${cid}" >/dev/null 2>&1 || true
+        echo "Failed to prepare the legacy BIOS boot files from ${os_image}" >&2
+        return 1
+    fi
+    docker rm -f "${cid}" >/dev/null
     mv "${out_dir}/eltorito.img" "${extract_dir}/boot/x86_64/loader/eltorito.img"
     rm -rf "${extract_dir}/boot/grub2/i386-pc"
     mv "${out_dir}/i386-pc" "${extract_dir}/boot/grub2/i386-pc"
