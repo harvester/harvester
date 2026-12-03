@@ -37,6 +37,7 @@ func TestSyncKubeVirtFeatureGates(t *testing.T) {
 	tests := []struct {
 		name          string
 		value         string
+		defaultValue  string
 		chart         *mgmtv3.ManagedChart
 		expectErr     string
 		expectGates   []interface{}
@@ -72,6 +73,22 @@ func TestSyncKubeVirtFeatureGates(t *testing.T) {
 				"spec": monitorSpec, kubeVirtAdditionalFeatureGatesKey: []interface{}{"VSOCK"},
 			}),
 			expectNoKey:   true,
+			expectUpdated: true,
+		},
+		{
+			name:          "empty value uses the default",
+			value:         "",
+			defaultValue:  "VSOCK",
+			chart:         newHarvesterManagedChart(false, map[string]interface{}{"spec": monitorSpec}),
+			expectGates:   []interface{}{"VSOCK"},
+			expectUpdated: true,
+		},
+		{
+			name:          "value overrides the default",
+			value:         "Snapshot",
+			defaultValue:  "VSOCK",
+			chart:         newHarvesterManagedChart(false, map[string]interface{}{"spec": monitorSpec}),
+			expectGates:   []interface{}{"Snapshot"},
 			expectUpdated: true,
 		},
 		{
@@ -122,6 +139,7 @@ func TestSyncKubeVirtFeatureGates(t *testing.T) {
 			}
 			setting := &harvesterv1.Setting{
 				ObjectMeta: metav1.ObjectMeta{Name: settings.KubeVirtFeatureGatesSettingName},
+				Default:    tc.defaultValue,
 				Value:      tc.value,
 			}
 
