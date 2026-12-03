@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -31,6 +32,7 @@ type secretHandler struct {
 	jobClient        jobV1.JobClient
 	jobCache         jobV1.JobCache
 	machineCache     ctlclusterv1.MachineCache
+	secretClient     ctlcorev1.SecretClient
 	secretController ctlcorev1.SecretController
 }
 
@@ -78,7 +80,39 @@ func (h *secretHandler) OnChanged(_ string, secret *v1.Secret) (*v1.Secret, erro
 		return secret, nil
 	}
 
+	// lookup custom upggradeInstructions from the annotations
+	// these can be used to skip specific steps in the upgrade path if needed
+	upgradeInstructions := &harvesterv1.Instructions{}
+	if val, ok := upgrade.Annotations[UpgradeInstructionsAnnotation]; ok {
+		err := json.Unmarshal([]byte(val), upgradeInstructions)
+		if err != nil {
+			return nil, fmt.Errorf("Failed to parse upgrade instructions: %v", err)
+		}
+	}
+	logrus.Debugf("found upgrade instructions: %v", upgradeInstructions)
+
 	upgradeCpy := upgrade.DeepCopy()
+
+	// if upgradeInstructions skip OS then wait for rke2PreDrainAnnotation to be set before skipping postDrain status
+	// this is set by the job controller once the pre-drain job has completed
+	if upgradeInstructions.SkipHarvesterOS && secret.Annotations[preDrainAnnotation] == secret.Annotations[rke2PreDrainAnnotation] && secret.Annotations[postDrainAnnotation] != secret.Annotations[rke2PostDrainAnnotation] && upgrade.Status.NodeStatuses[nodeName].State != StateSucceeded {
+		logrus.Debugf("HarvesterOS upgrade being skipped due to instructions")
+		secretCopy := secret.DeepCopy()
+
+		// we patch post drain annotation to ensure Rancher marks the upgrade as completed
+		secretCopy.Annotations[postDrainAnnotation] = secretCopy.Annotations[rke2PostDrainAnnotation]
+		if _, err := h.secretClient.Update(secretCopy); err != nil {
+			return secret, fmt.Errorf("error updating secret with rke2PostDrainAnnotation as part of skip instructions:%v", err)
+		}
+		// we also need to update the upgrade with correct node status
+		// update upgrade status as needed
+		// update upgrade status as needed
+		setNodeUpgradeStatus(upgradeCpy, nodeName, StateSucceeded, "", "OS upgrade skipped due to upgrade instructions")
+		_, err := h.upgradeClient.Update(upgradeCpy)
+		return secretCopy, err
+	}
+	// if upgradeInstructions skip RKE2 but need OS then we still need pre-drain
+	// and post drain jobs
 
 	switch upgrade.Status.NodeStatuses[nodeName].State {
 	case nodeStateImagesPreloaded:

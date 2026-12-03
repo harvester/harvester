@@ -35,6 +35,18 @@ const (
 	isoMountPath  = "/srv/www/htdocs/harvester-iso"
 )
 
+type RepoInterface interface {
+	CreateImageFromISO(isoURL string, checksum string, upgrade *harvesterv1.Upgrade) (*harvesterv1.VirtualMachineImage, error)
+	Bootstrap(upgrade *harvesterv1.Upgrade) error
+	Cleanup(upgrade *harvesterv1.Upgrade) error
+	GetImage(imageName string) (*harvesterv1.VirtualMachineImage, error)
+	GetVMNamespace() string
+	GetVMName(upgrade *harvesterv1.Upgrade) string
+	getImagesDiffList(upgrade *harvesterv1.Upgrade) ([]string, error)
+	getInfo(upgrade *harvesterv1.Upgrade) (*repoinfo.RepoInfo, error)
+	CreateDeployment(vmImage *harvesterv1.VirtualMachineImage, upgrade *harvesterv1.Upgrade) (*appsv1.Deployment, error)
+}
+
 // Images in the list will be retained during the image pruning process at
 // the end of an upgrade.
 var imageRetainList = []string{
@@ -47,26 +59,24 @@ var imageRetainList = []string{
 }
 
 type Repo struct {
-	ctx     context.Context
-	upgrade *harvesterv1.Upgrade
-	h       *upgradeHandler
+	ctx context.Context
+	h   *upgradeHandler
 
 	httpClient *http.Client
 }
 
-func NewUpgradeRepo(ctx context.Context, upgrade *harvesterv1.Upgrade, upgradeHandler *upgradeHandler) *Repo {
+func NewUpgradeRepo(ctx context.Context, upgradeHandler *upgradeHandler) *Repo {
 	return &Repo{
-		ctx:     ctx,
-		upgrade: upgrade,
-		h:       upgradeHandler,
+		ctx: ctx,
+		h:   upgradeHandler,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
 	}
 }
 
-func (r *Repo) Bootstrap() error {
-	image := r.upgrade.Status.ImageID
+func (r *Repo) Bootstrap(upgrade *harvesterv1.Upgrade) error {
+	image := upgrade.Status.ImageID
 	if image == "" {
 		return errors.New("upgrade repo image is not provided")
 	}
@@ -77,27 +87,27 @@ func (r *Repo) Bootstrap() error {
 
 	logrus.Infof("Create upgrade repo with image %v and service", image)
 
-	_, err = r.CreateDeployment(upgradeImage)
+	_, err = r.CreateDeployment(upgradeImage, upgrade)
 	if err != nil {
 		return err
 	}
 
-	_, err = r.createService()
+	_, err = r.createService(upgrade)
 	return err
 }
 
 // Clean repo related resources
-func (r *Repo) Cleanup() error {
+func (r *Repo) Cleanup(upgrade *harvesterv1.Upgrade) error {
 	logrus.Infof("Delete upgrade related resources")
-	if err := r.deleteVM(); err != nil {
+	if err := r.deleteVM(upgrade); err != nil {
 		logrus.Warnf("%s", err.Error())
 		return err
 	}
-	if err := r.deleteDeployment(); err != nil {
+	if err := r.deleteDeployment(upgrade); err != nil {
 		logrus.Warnf("%s", err.Error())
 		return err
 	}
-	if err := r.deleteService(); err != nil {
+	if err := r.deleteService(upgrade); err != nil {
 		logrus.Warnf("%s", err.Error())
 		return err
 	}
@@ -106,7 +116,7 @@ func (r *Repo) Cleanup() error {
 	// From v1.7.1 onwards, the upgrade-named storage class is no longer created.
 	// From v1.10 onwards, the upgrade repo PVC uses the cluster default StorageClass.
 	// This cleanup can be removed once most users have migrated past v1.7.x.
-	if err := r.deleteStorageClass(); err != nil {
+	if err := r.deleteStorageClass(upgrade); err != nil {
 		logrus.Warnf("%s", err.Error())
 		return err
 	}
@@ -118,8 +128,8 @@ func getISODisplayNameImageName(upgradeName string, version string) string {
 }
 
 // Deprecated: deleteStorageClass deletes the temporary storage class created in v1.7.0 for upgrade VM image.
-func (r *Repo) deleteStorageClass() error {
-	scName := r.upgrade.Name
+func (r *Repo) deleteStorageClass(upgrade *harvesterv1.Upgrade) error {
+	scName := upgrade.Name
 	sc, err := r.h.scClient.Get(scName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -128,7 +138,7 @@ func (r *Repo) deleteStorageClass() error {
 		return fmt.Errorf("failed to get storage class %s: %w", scName, err)
 	}
 	// Only delete if this SC was created by the v1.7.0 upgrade flow (identified by its upgrade label).
-	if sc.Labels[harvesterUpgradeLabel] != r.upgrade.Name {
+	if sc.Labels[harvesterUpgradeLabel] != upgrade.Name {
 		return nil
 	}
 	err = r.h.scClient.Delete(scName, &metav1.DeleteOptions{})
@@ -140,33 +150,33 @@ func (r *Repo) deleteStorageClass() error {
 
 // repoStorageClassName returns the StorageClass for the upgrade repo PVC.
 // shortcut: annotation only, no spec field; revisit when UpgradePlan (v2) CRD is introduced
-func (r *Repo) repoStorageClassName() string {
-	return r.upgrade.Annotations[util.AnnotationUpgradeStorageClass]
+func (r *Repo) repoStorageClassName(upgrade *harvesterv1.Upgrade) string {
+	return upgrade.Annotations[util.AnnotationUpgradeStorageClass]
 }
 
-func (r *Repo) CreateImageFromISO(isoURL string, checksum string) (*harvesterv1.VirtualMachineImage, error) {
+func (r *Repo) CreateImageFromISO(isoURL string, checksum string, upgrade *harvesterv1.Upgrade) (*harvesterv1.VirtualMachineImage, error) {
 	imageSpec := &harvesterv1.VirtualMachineImage{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: harvesterSystemNamespace,
-			Name:      r.upgrade.Name,
+			Name:      upgrade.Name,
 			Labels: map[string]string{
-				harvesterUpgradeLabel: r.upgrade.Name,
+				harvesterUpgradeLabel: upgrade.Name,
 			},
 			Annotations: map[string]string{
 				util.AnnotationUpgradeImage: "True",
 			},
 			OwnerReferences: []metav1.OwnerReference{
-				upgradeReference(r.upgrade),
+				upgradeReference(upgrade),
 			},
 		},
 		Spec: harvesterv1.VirtualMachineImageSpec{
-			DisplayName:            getISODisplayNameImageName(r.upgrade.Name, r.upgrade.Spec.Version),
+			DisplayName:            getISODisplayNameImageName(upgrade.Name, upgrade.Spec.Version),
 			SourceType:             harvesterv1.VirtualMachineImageSourceTypeDownload,
 			URL:                    isoURL,
 			Checksum:               checksum,
 			Retry:                  3,
 			Backend:                harvesterv1.VMIBackendCDI,
-			TargetStorageClassName: r.repoStorageClassName(),
+			TargetStorageClassName: r.repoStorageClassName(upgrade),
 		},
 	}
 
@@ -177,31 +187,31 @@ func (r *Repo) GetImage(imageName string) (*harvesterv1.VirtualMachineImage, err
 	return util.GetUpgradeImage(imageName, r.h.vmImageCache)
 }
 
-func (r *Repo) getVMName() string {
-	return fmt.Sprintf("%s%s", repoVMNamePrefix, r.upgrade.Name)
+func (r *Repo) getVMName(upgrade *harvesterv1.Upgrade) string {
+	return fmt.Sprintf("%s%s", repoVMNamePrefix, upgrade.Name)
 }
 
-func (r *Repo) GetVMName() string {
-	return r.getVMName()
+func (r *Repo) GetVMName(upgrade *harvesterv1.Upgrade) string {
+	return r.getVMName(upgrade)
 }
 
 func (r *Repo) GetVMNamespace() string {
 	return upgradeNamespace
 }
 
-func (r *Repo) deleteVM() error {
-	vmName := r.getVMName()
+func (r *Repo) deleteVM(upgrade *harvesterv1.Upgrade) error {
+	vmName := r.getVMName(upgrade)
 
 	vm, err := r.h.vmCache.Get(upgradeNamespace, vmName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.deleteImage("")
+			return r.deleteImage(upgrade, "")
 		}
 		return fmt.Errorf("failed to get repo vm %s/%s error %w", vm.Namespace, vm.Name, err)
 	}
 
 	if pvcName, ok := vm.Annotations[util.RemovedPVCsAnnotationKey]; ok {
-		if err := r.deleteImage(pvcName); err != nil {
+		if err := r.deleteImage(upgrade, pvcName); err != nil {
 			return err
 		}
 	}
@@ -216,8 +226,8 @@ func (r *Repo) deleteVM() error {
 	return fmt.Errorf("failed to delete repo vm %s/%s error %w", vm.Namespace, vm.Name, err)
 }
 
-func (r *Repo) deleteService() error {
-	nm := r.getRepoServiceName()
+func (r *Repo) deleteService(upgrade *harvesterv1.Upgrade) error {
+	nm := r.getRepoServiceName(upgrade)
 	// no serviceCache, delete via client directly
 	err := r.h.serviceClient.Delete(upgradeNamespace, nm, &metav1.DeleteOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -230,8 +240,8 @@ func (r *Repo) deleteService() error {
 // (1) If a PVC based on the image exists, it adds the PVC as the OwnerReference to the repo image.
 // Once the repo VM is deleted and VM's PVC is deleted, the repo image will be garbage collected.
 // (2) If there is no PVCs based on the repo image. We delete the image directly.
-func (r *Repo) deleteImage(pvcName string) error {
-	imageID := r.upgrade.Status.ImageID
+func (r *Repo) deleteImage(upgrade *harvesterv1.Upgrade, pvcName string) error {
+	imageID := upgrade.Status.ImageID
 	if imageID == "" {
 		logrus.Warnf("Upgrade repo image is not provided on upgrade status, skip")
 		return nil
@@ -274,27 +284,27 @@ func (r *Repo) deleteImage(pvcName string) error {
 	return err
 }
 
-func (r *Repo) getRepoServiceName() string {
-	return fmt.Sprintf("%s%s", repoServiceNamePrefix, r.upgrade.Name)
+func (r *Repo) getRepoServiceName(upgrade *harvesterv1.Upgrade) string {
+	return fmt.Sprintf("%s%s", repoServiceNamePrefix, upgrade.Name)
 }
 
-func (r *Repo) createService() (*corev1.Service, error) {
+func (r *Repo) createService(upgrade *harvesterv1.Upgrade) (*corev1.Service, error) {
 	service := corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: upgradeNamespace,
-			Name:      r.getRepoServiceName(),
+			Name:      r.getRepoServiceName(upgrade),
 			OwnerReferences: []metav1.OwnerReference{
-				upgradeReference(r.upgrade),
+				upgradeReference(upgrade),
 			},
 			Labels: map[string]string{
 				util.LabelVMCreator:            "harvester",
-				harvesterUpgradeLabel:          r.upgrade.Name,
+				harvesterUpgradeLabel:          upgrade.Name,
 				harvesterUpgradeComponentLabel: upgradeComponentRepo,
 			},
 		},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{
-				harvesterUpgradeLabel:          r.upgrade.Name,
+				harvesterUpgradeLabel:          upgrade.Name,
 				harvesterUpgradeComponentLabel: upgradeComponentRepo,
 			},
 			Ports: []corev1.ServicePort{
@@ -310,8 +320,8 @@ func (r *Repo) createService() (*corev1.Service, error) {
 	return r.h.serviceClient.Create(&service)
 }
 
-func (r *Repo) getInfo() (*repoinfo.RepoInfo, error) {
-	releaseURL := fmt.Sprintf("http://%s.%s/harvester-iso/harvester-release.yaml", r.getRepoServiceName(), upgradeNamespace)
+func (r *Repo) getInfo(upgrade *harvesterv1.Upgrade) (*repoinfo.RepoInfo, error) {
+	releaseURL := fmt.Sprintf("http://%s.%s/harvester-iso/harvester-release.yaml", r.getRepoServiceName(upgrade), upgradeNamespace)
 
 	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, releaseURL, nil)
 	if err != nil {
@@ -341,9 +351,9 @@ func (r *Repo) getInfo() (*repoinfo.RepoInfo, error) {
 	return &info, nil
 }
 
-func (r *Repo) getImageList(version string, imageList map[string]bool) error {
+func (r *Repo) getImageList(version string, imageList map[string]bool, upgrade *harvesterv1.Upgrade) error {
 	imageListURL := fmt.Sprintf("http://%s.%s/harvester-iso/bundle/harvester/images-lists-archive/%s/image_list_all.txt",
-		r.getRepoServiceName(),
+		r.getRepoServiceName(upgrade),
 		upgradeNamespace,
 		version,
 	)
@@ -384,7 +394,7 @@ func applyImageRetainList(imageList []string) []string {
 	return imageList
 }
 
-func (r *Repo) getImagesDiffList() ([]string, error) {
+func (r *Repo) getImagesDiffList(upgrade *harvesterv1.Upgrade) ([]string, error) {
 	previousImageList := make(map[string]bool)
 	currentImageList := make(map[string]bool)
 
@@ -396,13 +406,13 @@ func (r *Repo) getImagesDiffList() ([]string, error) {
 	}
 
 	if err := retry.OnError(backoff, util.IsRetriableNetworkError, func() error {
-		logrus.Infof("Trying to get %s image list", r.upgrade.Status.PreviousVersion)
-		err := r.getImageList(r.upgrade.Status.PreviousVersion, previousImageList)
+		logrus.Infof("Trying to get %s image list", upgrade.Status.PreviousVersion)
+		err := r.getImageList(upgrade.Status.PreviousVersion, previousImageList, upgrade)
 		if err != nil {
 			return err
 		}
 		logrus.Infof("Trying to get %s image list", currentVersion)
-		return r.getImageList(currentVersion, currentImageList)
+		return r.getImageList(currentVersion, currentImageList, upgrade)
 	}); err != nil {
 		return nil, err
 	}
@@ -434,7 +444,7 @@ exec nginx -g 'daemon off;'`}
 	}
 }
 
-func (r *Repo) CreateDeployment(vmImage *harvesterv1.VirtualMachineImage) (*appsv1.Deployment, error) {
+func (r *Repo) CreateDeployment(vmImage *harvesterv1.VirtualMachineImage, upgrade *harvesterv1.Upgrade) (*appsv1.Deployment, error) {
 	pvc, err := r.h.pvcClient.Get(upgradeNamespace, vmImage.Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get upgrade repo PVC %s: %w", vmImage.Name, err)
@@ -444,7 +454,7 @@ func (r *Repo) CreateDeployment(vmImage *harvesterv1.VirtualMachineImage) (*apps
 	if pvc.Spec.VolumeMode != nil {
 		volumeMode = *pvc.Spec.VolumeMode
 	}
-	return r.h.deploymentClient.Create(r.repoDeployment(vmImage.Name, volumeMode))
+	return r.h.deploymentClient.Create(r.repoDeployment(vmImage.Name, volumeMode, upgrade))
 }
 
 // repoContainer builds the nginx-iso-server container for the upgrade repo deployment.
@@ -483,17 +493,17 @@ func repoContainer(image string, mode corev1.PersistentVolumeMode) corev1.Contai
 	return c
 }
 
-func (r *Repo) repoDeployment(pvcName string, mode corev1.PersistentVolumeMode) *appsv1.Deployment {
+func (r *Repo) repoDeployment(pvcName string, mode corev1.PersistentVolumeMode, upgrade *harvesterv1.Upgrade) *appsv1.Deployment {
 	labels := map[string]string{
-		harvesterUpgradeLabel:          r.upgrade.Name,
+		harvesterUpgradeLabel:          upgrade.Name,
 		harvesterUpgradeComponentLabel: upgradeComponentRepo,
 	}
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            r.GetDeploymentName(),
+			Name:            r.GetDeploymentName(upgrade),
 			Namespace:       upgradeNamespace,
 			Labels:          labels,
-			OwnerReferences: []metav1.OwnerReference{upgradeReference(r.upgrade)},
+			OwnerReferences: []metav1.OwnerReference{upgradeReference(upgrade)},
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: ptr.To(int32(1)),
@@ -502,7 +512,7 @@ func (r *Repo) repoDeployment(pvcName string, mode corev1.PersistentVolumeMode) 
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
 				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{repoContainer(util.GetPreviousUpgradeImage(r.upgrade), mode)},
+					Containers: []corev1.Container{repoContainer(util.GetPreviousUpgradeImage(upgrade), mode)},
 					DNSPolicy:  corev1.DNSClusterFirst,
 					Volumes: []corev1.Volume{{
 						Name: isoVolumeName,
@@ -518,14 +528,14 @@ func (r *Repo) repoDeployment(pvcName string, mode corev1.PersistentVolumeMode) 
 	}
 }
 
-func (r *Repo) deleteDeployment() error {
-	err := r.h.deploymentClient.Delete(r.GetVMNamespace(), r.GetDeploymentName(), &metav1.DeleteOptions{})
+func (r *Repo) deleteDeployment(upgrade *harvesterv1.Upgrade) error {
+	err := r.h.deploymentClient.Delete(r.GetVMNamespace(), r.GetDeploymentName(upgrade), &metav1.DeleteOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete deployment %s/%s error %w", r.GetVMNamespace(), r.GetDeploymentName(), err)
+		return fmt.Errorf("failed to delete deployment %s/%s error %w", r.GetVMNamespace(), r.GetDeploymentName(upgrade), err)
 	}
 	return nil
 }
 
-func (r *Repo) GetDeploymentName() string {
-	return fmt.Sprintf("%s%s", repoServiceNamePrefix, r.upgrade.Name)
+func (r *Repo) GetDeploymentName(upgrade *harvesterv1.Upgrade) string {
+	return fmt.Sprintf("%s%s", repoServiceNamePrefix, upgrade.Name)
 }
