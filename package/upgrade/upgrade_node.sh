@@ -722,6 +722,32 @@ set_nic_names_by_mac_address() {
   fi
 }
 
+# Installers before harvester/harvester#11837 wrote /etc/multipath/conf.d with
+# permissions 0644 (420) into /oem/90_custom.yaml. The upgrade never rewrites that
+# file, and yip creates missing parent directories with the same mode, so
+# /etc/multipath or /etc/multipath/conf.d can end up without the execute bit.
+# qemu-pr-helper drops capabilities and then can't read /etc/multipath/prkeys or
+# the multipath configuration, so SCSI-3 persistent reservations fail.
+fix_oem_multipath_permissions() {
+  local custom90_file="${HOST_DIR}/oem/90_custom.yaml"
+
+  if [ ! -f "$custom90_file" ]; then
+    echo "File not found: $custom90_file"
+    return
+  fi
+
+  sed -i -E '/^[[:space:]]*- path: "?\/etc\/multipath\/conf\.d"?[[:space:]]*$/{n;s/^([[:space:]]*permissions:[[:space:]]*)(420|0644)[[:space:]]*$/\1493/}' "$custom90_file"
+
+  # The OEM change applies at the next boot. A node that skips the OS upgrade does
+  # not reboot, so also fix the live directories now.
+  local dir
+  for dir in "${HOST_DIR}/etc/multipath" "${HOST_DIR}/etc/multipath/conf.d"; do
+    if [ -d "$dir" ]; then
+      chmod 0755 "$dir"
+    fi
+  done
+}
+
 upgrade_os() {
   # The trap will be only effective from this point to the end of the execution
   trap clean_up_tmp_files EXIT
@@ -736,6 +762,9 @@ upgrade_os() {
     current_server_flavor=$(yq e '.serverFlavor // "community"' "$host_release_file")
   fi
   echo "Current server flavor: $current_server_flavor, repo server flavor: $REPO_SERVER_FLAVOR"
+
+  # Run before the skip check below, so nodes that skip the OS upgrade are fixed too.
+  fix_oem_multipath_permissions
 
   if [ "$REPO_OS_PRETTY_NAME" = "$CURRENT_OS_VERSION" ] && [ "$REPO_SERVER_FLAVOR" = "$current_server_flavor" ]; then
     echo "Skip upgrading OS. The OS version is already \"$CURRENT_OS_VERSION\" ($current_server_flavor)."
@@ -840,6 +869,10 @@ name: "disable longhorn multipathing"
 stages:
    initramfs:
      - directories:
+       - path: "/etc/multipath"
+         permissions: 0755
+         owner: 0
+         group: 0
        - path: "/etc/multipath/conf.d"
          permissions: 0755
          owner: 0
