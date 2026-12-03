@@ -737,6 +737,15 @@ fix_oem_multipath_permissions() {
   fi
 
   sed -i -E '/^[[:space:]]*- path: "?\/etc\/multipath\/conf\.d"?[[:space:]]*$/{n;s/^([[:space:]]*permissions:[[:space:]]*)(420|0644)[[:space:]]*$/\1493/}' "$custom90_file"
+
+  # The OEM change applies at the next boot. A node that skips the OS upgrade does
+  # not reboot, so also fix the live directories now.
+  local dir
+  for dir in "${HOST_DIR}/etc/multipath" "${HOST_DIR}/etc/multipath/conf.d"; do
+    if [ -d "$dir" ]; then
+      chmod 0755 "$dir"
+    fi
+  done
 }
 
 upgrade_os() {
