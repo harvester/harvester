@@ -1586,7 +1586,7 @@ func showNetworkPage(c *Console) error {
 	if mgmtNetwork.Method != config.NetworkMethodStatic {
 		return showNext(c, askVlanIDPanel, askBondModePanel, askNetworkMethodPanel, askNetworkTypePanel, askInterfacePanel)
 	}
-	return showNext(c, askVlanIDPanel, askBondModePanel, askNetworkMethodPanel, addressPanel, addrMaskPanel, gatewayPanel, mtuPanel, askNetworkTypePanel, askInterfacePanel)
+	return showNext(c, askVlanIDPanel, askBondModePanel, askNetworkMethodPanel, addressPanel, addrMaskPanel, mtuPanel, askNetworkTypePanel, askInterfacePanel)
 }
 
 func showHostnamePage(c *Console) error {
