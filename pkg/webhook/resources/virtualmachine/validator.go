@@ -1066,8 +1066,9 @@ func (v *vmValidator) validateTargetVolumeEntry(entry util.VolumeClaimTemplateEn
 // KubeVirt stores a Filesystem volume as a disk.img file sized to the free space left after the
 // filesystem metadata and its own reserve (MinimumReservePVCBytes). A target with the same requested
 // size as a Block source therefore always ends up smaller than the source, and the volume migration
-// fails and retries forever. The usable size is estimated with CDI's filesystem overhead for the
-// target storage class, the same value CDI uses to size Filesystem DataVolumes.
+// fails and retries forever. The minimum target size follows CDI's sizing of Filesystem volumes
+// (size * (1 + filesystem overhead of the target storage class)) plus a fixed margin for filesystems
+// with a large fixed cost, such as the ext4 journal on small volumes.
 func (v *vmValidator) validateFilesystemTargetCapacity(entry util.VolumeClaimTemplateEntry, targetPVC *corev1.PersistentVolumeClaim, fieldPath string) error {
 	if !isBlockVolumeMode(entry.Spec.VolumeMode) || isBlockVolumeMode(targetPVC.Spec.VolumeMode) {
 		return nil
@@ -1081,19 +1082,29 @@ func (v *vmValidator) validateFilesystemTargetCapacity(entry util.VolumeClaimTem
 	}
 	overhead := v.filesystemOverhead(scName)
 
-	usable := int64(float64(targetSize.Value()) * (1 - overhead))
-	if usable >= sourceSize.Value() {
+	minimum := MinFilesystemTargetSize(sourceSize.Value(), overhead)
+	if targetSize.Value() >= minimum {
 		return nil
 	}
 
-	const mi = int64(1024 * 1024)
-	minimum := int64(math.Ceil(float64(sourceSize.Value())/(1-overhead)/float64(mi))) * mi
 	return werror.NewInvalidError(
-		fmt.Sprintf("targetVolume %s is a Filesystem volume and keeps %.1f%% of its size for filesystem overhead, "+
-			"so it cannot hold the %s Block source volume %s. Please use a Block volume of at least %s, "+
+		fmt.Sprintf("targetVolume %s is a Filesystem volume, so it needs room for the filesystem overhead (%.1f%% for storage class %s) "+
+			"in addition to the %s Block source volume %s. Please use a Block volume of at least %s, "+
 			"or a Filesystem volume of at least %s",
-			targetPVC.Name, overhead*100, sourceSize.String(), entry.Name, sourceSize.String(),
+			targetPVC.Name, overhead*100, scName, sourceSize.String(), entry.Name, sourceSize.String(),
 			resource.NewQuantity(minimum, resource.BinarySI).String()), fieldPath)
+}
+
+// filesystemTargetMargin covers filesystems with a large fixed cost, such as the ext4 journal and
+// metadata on small volumes, and KubeVirt's MinimumReservePVCBytes.
+const filesystemTargetMargin = int64(64 * 1024 * 1024)
+
+// MinFilesystemTargetSize returns the smallest Filesystem volume, in bytes rounded up to MiB, that can
+// hold a disk of sourceBytes: sourceBytes * (1 + overhead) + filesystemTargetMargin.
+func MinFilesystemTargetSize(sourceBytes int64, overhead float64) int64 {
+	const mi = int64(1024 * 1024)
+	withOverhead := int64(math.Ceil(float64(sourceBytes)*(1+overhead)/float64(mi))) * mi
+	return withOverhead + filesystemTargetMargin
 }
 
 // cdiConfigName is the name of the cluster-wide CDIConfig object.
