@@ -64,6 +64,7 @@ type LonghornRestoreEngine struct {
 	vmBackupController  ctlharvesterv1.VirtualMachineBackupController
 	vmBackupCache       ctlharvesterv1.VirtualMachineBackupCache
 	vmrCache            ctlharvesterv1.VirtualMachineRestoreCache
+	vmImageCache        ctlharvesterv1.VirtualMachineImageCache
 }
 
 func GetRestoreEngine(
@@ -84,6 +85,7 @@ func GetRestoreEngine(
 	vmBackupController ctlharvesterv1.VirtualMachineBackupController,
 	vmBackupCache ctlharvesterv1.VirtualMachineBackupCache,
 	vmrCache ctlharvesterv1.VirtualMachineRestoreCache,
+	vmImageCache ctlharvesterv1.VirtualMachineImageCache,
 ) engine.RestoreEngine {
 	return &LonghornRestoreEngine{
 		vmbo:                vmbo,
@@ -103,6 +105,7 @@ func GetRestoreEngine(
 		vmBackupController:  vmBackupController,
 		vmBackupCache:       vmBackupCache,
 		vmrCache:            vmrCache,
+		vmImageCache:        vmImageCache,
 	}
 }
 
@@ -465,6 +468,20 @@ func (lre *LonghornRestoreEngine) createPVC(
 	restoreName := lre.vmro.GetName(vmr)
 	annotations := pvchelper.BuildRestoreAnnotations(sourceAnnotations, restoreName, restorecommon.RestoreNameAnnotation)
 
+	// Use the recorded StorageClass, or the VM image's StorageClass on this
+	// cluster when the recorded one only exists under an older naming scheme.
+	if recorded := pvcSpec.StorageClassName; recorded != nil {
+		sc, err := util.ResolveBackupPVCStorageClass(lre.scCache, lre.vmImageCache, sourceAnnotations, *recorded)
+		if err == nil && sc.Name != *recorded {
+			logrus.WithFields(logrus.Fields{
+				"namespace":            namespace,
+				"pvc":                  pvcName,
+				"recordedStorageClass": *recorded,
+				"storageClass":         sc.Name,
+			}).Info("restore PVC with the VM image storage class, the recorded storage class does not exist")
+			pvcSpec.StorageClassName = ptr.To(sc.Name)
+		}
+	}
 	pvc := pvchelper.BuildPVCFromSnapshot(namespace, pvcName, vsName, labels, annotations, pvcSpec)
 
 	_, err := lre.pvcClient.Create(pvc)

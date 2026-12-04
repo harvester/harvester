@@ -115,6 +115,7 @@ func RegisterRestore(ctx context.Context, management *config.Management, _ confi
 type restoreControllerSet struct {
 	vmrs            ctlharvesterv1.VirtualMachineRestoreController
 	vmbs            ctlharvesterv1.VirtualMachineBackupController
+	vmImages        ctlharvesterv1.VirtualMachineImageController
 	vms             ctlkubevirtv1.VirtualMachineController
 	vmis            ctlkubevirtv1.VirtualMachineInstanceController
 	pvcs            ctlcorev1.PersistentVolumeClaimController
@@ -136,6 +137,7 @@ func getRestoreControllers(management *config.Management) *restoreControllerSet 
 	return &restoreControllerSet{
 		vmrs:            management.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineRestore(),
 		vmbs:            management.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineBackup(),
+		vmImages:        management.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineImage(),
 		vms:             management.VirtFactory.Kubevirt().V1().VirtualMachine(),
 		vmis:            management.VirtFactory.Kubevirt().V1().VirtualMachineInstance(),
 		pvcs:            management.CoreFactory.Core().V1().PersistentVolumeClaim(),
@@ -212,6 +214,7 @@ func newRestoreEngines(
 			controllers.vmbs,
 			controllers.vmbs.Cache(),
 			controllers.vmrs.Cache(),
+			controllers.vmImages.Cache(),
 		),
 		harvesterv1.Snapshot: restoresnapshot.GetRestoreEngine(
 			vmbo,
