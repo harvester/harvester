@@ -3,7 +3,9 @@ package virtualmachine
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
+	"strconv"
 	"strings"
 
 	v1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
@@ -17,8 +19,10 @@ import (
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	authorizationv1client "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	kubevirtv1 "kubevirt.io/api/core/v1"
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	backupcommon "github.com/harvester/harvester/pkg/backup/common"
+	ctlcdiv1 "github.com/harvester/harvester/pkg/generated/controllers/cdi.kubevirt.io/v1beta1"
 	ctlharvestercorev1 "github.com/harvester/harvester/pkg/generated/controllers/core/v1"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
 	ctlcniv1 "github.com/harvester/harvester/pkg/generated/controllers/k8s.cni.cncf.io/v1"
@@ -48,6 +52,7 @@ func NewValidator(
 	scCache ctlstoragev1.StorageClassCache,
 	settingCache ctlharvesterv1.SettingCache,
 	backingImageCache ctllonghornv1.BackingImageCache,
+	cdiConfigCache ctlcdiv1.CDIConfigCache,
 	sar authorizationv1client.SubjectAccessReviewInterface,
 ) types.Validator {
 	return &vmValidator{
@@ -60,6 +65,7 @@ func NewValidator(
 		scCache:           scCache,
 		settingCache:      settingCache,
 		backingImageCache: backingImageCache,
+		cdiConfigCache:    cdiConfigCache,
 		sar:               sar,
 		vmbr:              backupcommon.NewVMBackupReader(),
 		rqCalculator:      resourcequota.NewCalculator(nsCache, podCache, rqCache, vmimCache, settingCache),
@@ -77,6 +83,7 @@ type vmValidator struct {
 	scCache           ctlstoragev1.StorageClassCache
 	settingCache      ctlharvesterv1.SettingCache
 	backingImageCache ctllonghornv1.BackingImageCache
+	cdiConfigCache    ctlcdiv1.CDIConfigCache
 	sar               authorizationv1client.SubjectAccessReviewInterface
 	vmbr              backupcommon.VMBackupReader
 	rqCalculator      *resourcequota.Calculator
@@ -1052,7 +1059,81 @@ func (v *vmValidator) validateTargetVolumeEntry(entry util.VolumeClaimTemplateEn
 				entry.Name, sourceSize.String()), fieldPath)
 	}
 
-	return nil
+	return v.validateFilesystemTargetCapacity(entry, targetPVC, fieldPath)
+}
+
+// validateFilesystemTargetCapacity rejects a Filesystem target that cannot hold a Block source.
+// KubeVirt stores a Filesystem volume as a disk.img file sized to the free space left after the
+// filesystem metadata and its own reserve (MinimumReservePVCBytes). A target with the same requested
+// size as a Block source therefore always ends up smaller than the source, and the volume migration
+// fails and retries forever. The usable size is estimated with CDI's filesystem overhead for the
+// target storage class, the same value CDI uses to size Filesystem DataVolumes.
+func (v *vmValidator) validateFilesystemTargetCapacity(entry util.VolumeClaimTemplateEntry, targetPVC *corev1.PersistentVolumeClaim, fieldPath string) error {
+	if !isBlockVolumeMode(entry.Spec.VolumeMode) || isBlockVolumeMode(targetPVC.Spec.VolumeMode) {
+		return nil
+	}
+
+	sourceSize := entry.Spec.Resources.Requests.Storage()
+	targetSize := targetPVC.Spec.Resources.Requests.Storage()
+	scName := ""
+	if targetPVC.Spec.StorageClassName != nil {
+		scName = *targetPVC.Spec.StorageClassName
+	}
+	overhead := v.filesystemOverhead(scName)
+
+	usable := int64(float64(targetSize.Value()) * (1 - overhead))
+	if usable >= sourceSize.Value() {
+		return nil
+	}
+
+	const mi = int64(1024 * 1024)
+	minimum := int64(math.Ceil(float64(sourceSize.Value())/(1-overhead)/float64(mi))) * mi
+	return werror.NewInvalidError(
+		fmt.Sprintf("targetVolume %s is a Filesystem volume and keeps %.1f%% of its size for filesystem overhead, "+
+			"so it cannot hold the %s Block source volume %s. Please use a Block volume of at least %s, "+
+			"or a Filesystem volume of at least %s",
+			targetPVC.Name, overhead*100, sourceSize.String(), entry.Name, sourceSize.String(),
+			resource.NewQuantity(minimum, resource.BinarySI).String()), fieldPath)
+}
+
+// cdiConfigName is the name of the cluster-wide CDIConfig object.
+const cdiConfigName = "config"
+
+// defaultFilesystemOverhead is CDI's default when CDIConfig has no value.
+const defaultFilesystemOverhead = 0.055
+
+// filesystemOverhead returns CDI's filesystem overhead for the storage class, then the global value,
+// then CDI's default.
+func (v *vmValidator) filesystemOverhead(scName string) float64 {
+	if v.cdiConfigCache == nil {
+		return defaultFilesystemOverhead
+	}
+	config, err := v.cdiConfigCache.Get(cdiConfigName)
+	if err != nil || config.Status.FilesystemOverhead == nil {
+		return defaultFilesystemOverhead
+	}
+	fo := config.Status.FilesystemOverhead
+	if p, ok := fo.StorageClass[scName]; ok && scName != "" {
+		if f, ok := parseOverhead(p); ok {
+			return f
+		}
+	}
+	if f, ok := parseOverhead(fo.Global); ok {
+		return f
+	}
+	return defaultFilesystemOverhead
+}
+
+func parseOverhead(p cdiv1.Percent) (float64, bool) {
+	f, err := strconv.ParseFloat(string(p), 64)
+	if err != nil || f < 0 || f >= 1 {
+		return 0, false
+	}
+	return f, true
+}
+
+func isBlockVolumeMode(mode *corev1.PersistentVolumeMode) bool {
+	return mode != nil && *mode == corev1.PersistentVolumeBlock
 }
 
 func (v *vmValidator) validateVMStateStorageClass(vm *kubevirtv1.VirtualMachine) error {
