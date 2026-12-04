@@ -27,6 +27,8 @@ type Handler struct {
 	vms            ctlvirtv1.VirtualMachineClient
 	vmCache        ctlvirtv1.VirtualMachineCache
 	vmimController ctlvirtv1.VirtualMachineInstanceMigrationController
+	vmimCache      ctlvirtv1.VirtualMachineInstanceMigrationCache
+	podController  ctlcorev1.PodController
 	podCache       ctlcorev1.PodCache
 	pods           ctlcorev1.PodClient
 	settingCache   ctlharvesterv1.SettingCache

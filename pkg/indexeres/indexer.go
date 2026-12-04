@@ -9,6 +9,7 @@ import (
 	"github.com/rancher/steve/pkg/server"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/config"
@@ -17,14 +18,15 @@ import (
 )
 
 const (
-	PVCByDataSourceVolumeSnapshotIndex = "harvesterhci.io/pvc-by-data-source-volume-snapshot"
-	PodByNodeNameIndex                 = "harvesterhci.io/pod-by-nodename"
-	PodByPVCIndex                      = "harvesterhci.io/pod-by-pvc"
-	VolumeByNodeIndex                  = "harvesterhci.io/volume-by-node"
-	VMBackupBySourceVMUIDIndex         = "harvesterhci.io/vmbackup-by-source-vm-uid"
-	VMBackupBySourceVMNameIndex        = "harvesterhci.io/vmbackup-by-source-vm-name"
-	VMTemplateVersionByImageIDIndex    = "harvesterhci.io/vmtemplateversion-by-image-id"
-	VolumeSnapshotBySourcePVCIndex     = "harvesterhci.io/volumesnapshot-by-source-pvc"
+	PVCByDataSourceVolumeSnapshotIndex   = "harvesterhci.io/pvc-by-data-source-volume-snapshot"
+	PodByNodeNameIndex                   = "harvesterhci.io/pod-by-nodename"
+	PodByPVCIndex                        = "harvesterhci.io/pod-by-pvc"
+	VolumeByNodeIndex                    = "harvesterhci.io/volume-by-node"
+	VMBackupBySourceVMUIDIndex           = "harvesterhci.io/vmbackup-by-source-vm-uid"
+	VMBackupBySourceVMNameIndex          = "harvesterhci.io/vmbackup-by-source-vm-name"
+	VMTemplateVersionByImageIDIndex      = "harvesterhci.io/vmtemplateversion-by-image-id"
+	VolumeSnapshotBySourcePVCIndex       = "harvesterhci.io/volumesnapshot-by-source-pvc"
+	VMIMByStorageMigrationSourcePodIndex = "harvesterhci.io/vmim-by-storage-migration-source-pod"
 )
 
 func Setup(ctx context.Context, _ *server.Server, _ *server.Controllers, _ config.Options) error {
@@ -55,6 +57,9 @@ func Setup(ctx context.Context, _ *server.Server, _ *server.Controllers, _ confi
 	vmInformer := management.VirtFactory.Kubevirt().V1().VirtualMachine().Cache()
 	vmInformer.AddIndexer(indexeresutil.VMByPVCIndex, indexeresutil.VMByPVC)
 	vmInformer.AddIndexer(indexeresutil.VMByNonShareablePVCIndex, indexeresutil.VMByNonShareablePVC)
+
+	vmimInformer := management.VirtFactory.Kubevirt().V1().VirtualMachineInstanceMigration().Cache()
+	vmimInformer.AddIndexer(VMIMByStorageMigrationSourcePodIndex, VMIMByStorageMigrationSourcePod)
 
 	scInformer := management.StorageFactory.Storage().V1().StorageClass().Cache()
 	scInformer.AddIndexer(indexeresutil.StorageClassBySecretIndex, indexeresutil.StorageClassBySecret)
@@ -132,4 +137,31 @@ func volumeSnapshotBySourcePVC(obj *snapshotv1.VolumeSnapshot) ([]string, error)
 
 func VolumeByNodeName(obj *lhv1beta2.Volume) ([]string, error) {
 	return []string{obj.Spec.NodeID}, nil
+}
+
+// EligibleStorageMigrationSourcePod returns the source pod name if vmim is a succeeded
+// volume-update migration with distinct, non-empty source and target pods.
+func EligibleStorageMigrationSourcePod(vmim *kubevirtv1.VirtualMachineInstanceMigration) (string, bool) {
+	if vmim == nil || vmim.Status.Phase != kubevirtv1.MigrationSucceeded {
+		return "", false
+	}
+	if vmim.Labels[kubevirtv1.VolumesUpdateMigration] == "" {
+		return "", false
+	}
+	state := vmim.Status.MigrationState
+	if state == nil || !state.Completed || state.Failed {
+		return "", false
+	}
+	if state.SourcePod == "" || state.TargetPod == "" || state.SourcePod == state.TargetPod {
+		return "", false
+	}
+	return state.SourcePod, true
+}
+
+func VMIMByStorageMigrationSourcePod(obj *kubevirtv1.VirtualMachineInstanceMigration) ([]string, error) {
+	sourcePod, ok := EligibleStorageMigrationSourcePod(obj)
+	if !ok {
+		return nil, nil
+	}
+	return []string{util.NamespacedName(obj.Namespace, sourcePod)}, nil
 }
