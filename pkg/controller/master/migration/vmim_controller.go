@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/tools/cache"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	"github.com/harvester/harvester/pkg/util"
@@ -27,9 +28,10 @@ const (
 
 // The handler adds the AnnotationMigrationUID annotation to the VMI when vmim starts.
 // And also adjusts the ResourceQuota per vmim phase
-func (h *Handler) OnVmimChanged(_ string, vmim *kubevirtv1.VirtualMachineInstanceMigration) (*kubevirtv1.VirtualMachineInstanceMigration, error) {
+func (h *Handler) OnVmimChanged(key string, vmim *kubevirtv1.VirtualMachineInstanceMigration) (*kubevirtv1.VirtualMachineInstanceMigration, error) {
 	if vmim == nil {
-		return nil, nil
+		// the migration is gone; let the VMI handler reset any migration state that still points at it
+		return nil, h.enqueueVMIsWithMigrationState(key)
 	}
 
 	vmi, err := h.vmiCache.Get(vmim.Namespace, vmim.Spec.VMIName)
@@ -46,6 +48,13 @@ func (h *Handler) OnVmimChanged(_ string, vmim *kubevirtv1.VirtualMachineInstanc
 	phase := vmim.Status.Phase
 	// debug log shows, after vmim was deleted, the OnChange here may be called two times
 	logrus.Debugf("syncing vmim %s/%s/%s phase %v abortRequested %v deleted %t", vmim.Namespace, vmim.Name, vmi.Name, phase, abortRequested, vmim.DeletionTimestamp != nil)
+
+	// A migration that is deleted before it finishes (for example, when a storage migration is cancelled)
+	// never reaches Failed or Succeeded. Clean up its state here, otherwise the VMI keeps the migration
+	// annotations and the VM looks like it is still migrating.
+	if vmim.DeletionTimestamp != nil {
+		return h.handleDeletedMigration(vmi, vmim)
+	}
 
 	switch phase {
 	case kubevirtv1.MigrationPhaseUnset:
@@ -106,6 +115,56 @@ func (h *Handler) handleFinishedMigration(vmi *kubevirtv1.VirtualMachineInstance
 		logrus.Infof("vmim %s/%s is on phase %s but fail to reset vmi %s state %s", vmim.Namespace, vmim.Name, vmim.Status.Phase, vmi.Name, err.Error())
 		return nil, err
 	}
+	return vmim, nil
+}
+
+// enqueueVMIsWithMigrationState enqueues the VMIs in the namespace of a removed migration that still
+// carry a migration state, so resetOrphanedMigrationState can check them
+func (h *Handler) enqueueVMIsWithMigrationState(key string) error {
+	if h.vmiController == nil {
+		return nil
+	}
+	namespace, _, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil {
+		return nil
+	}
+	vmis, err := h.vmiCache.List(namespace, labels.Everything())
+	if err != nil {
+		return err
+	}
+	for _, vmi := range vmis {
+		if vmi.Annotations[util.AnnotationMigrationUID] != "" {
+			h.vmiController.Enqueue(vmi.Namespace, vmi.Name)
+		}
+	}
+	return nil
+}
+
+// when vmim is deleted
+func (h *Handler) handleDeletedMigration(vmi *kubevirtv1.VirtualMachineInstance, vmim *kubevirtv1.VirtualMachineInstanceMigration) (*kubevirtv1.VirtualMachineInstanceMigration, error) {
+	// the annotations belong to another migration, leave them alone
+	if vmi.Annotations[util.AnnotationMigrationUID] != string(vmim.UID) {
+		return vmim, nil
+	}
+
+	if vmim.Status.Phase == kubevirtv1.MigrationFailed || vmim.Status.Phase == kubevirtv1.MigrationSucceeded {
+		return h.handleFinishedMigration(vmi, vmim)
+	}
+
+	// restoreResourceQuota only acts on finished migrations, but the quota was already scaled when the migration was pending
+	if exist, err := h.isNamespaceManagedByResourceQuota(vmi.Namespace); err != nil {
+		return nil, fmt.Errorf("failed to check if the namespace is managed by the resource quota: %w", err)
+	} else if exist {
+		if err := h.restoreResourceQuotaWithVMI(vmi); err != nil {
+			return nil, fmt.Errorf("failed to restore resource quota of deleted vmim %s/%s: %w", vmim.Namespace, vmim.Name, err)
+		}
+	}
+
+	if err := h.resetHarvesterMigrationStateInVmiAndSyncVM(vmi); err != nil {
+		return nil, fmt.Errorf("failed to reset migration state of vmi %s/%s after vmim %s was deleted: %w", vmi.Namespace, vmi.Name, vmim.Name, err)
+	}
+
+	logrus.Infof("vmim %s/%s was deleted in phase %s, reset the migration state of vmi %s", vmim.Namespace, vmim.Name, vmim.Status.Phase, vmi.Name)
 	return vmim, nil
 }
 
