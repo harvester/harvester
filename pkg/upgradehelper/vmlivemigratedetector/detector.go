@@ -148,7 +148,12 @@ func (d *VMLiveMigrateDetector) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to get nodes: %w", err)
 	}
 
-	nonLiveMigratableVMNames, err := virtualmachineinstance.GetAllNonLiveMigratableVMINames(vmis, nodes)
+	kubevirt, err := d.virtClient.KubeVirt(util.HarvesterSystemNamespaceName).Get(ctx, util.KubeVirtObjectName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to get KubeVirt %s/%s: %w", util.HarvesterSystemNamespaceName, util.KubeVirtObjectName, err)
+	}
+
+	nonLiveMigratableVMNames, err := virtualmachineinstance.GetAllNonLiveMigratableVMINames(vmis, nodes, kubevirt.Spec.Configuration.EvictionStrategy)
 	if err != nil {
 		return err
 	}

@@ -639,7 +639,7 @@ func Test_validateAddons(t *testing.T) {
 		clientset := fake.NewSimpleClientset()
 		fakeAddonCache := fakeclients.AddonCache(clientset.HarvesterhciV1beta1().Addons)
 
-		validator := NewValidator(nil, fakeAddonCache, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*upgradeValidator)
+		validator := NewValidator(nil, fakeAddonCache, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil).(*upgradeValidator)
 		addon := getTestAddon(tc.enabled)
 		if tc.addonState != "" {
 			setAddonState(addon, tc.addonState)
@@ -781,6 +781,98 @@ func TestUpgradeValidator_checkStaleHotplugVolumes(t *testing.T) {
 			}
 
 			err := validator.checkStaleHotplugVolumes()
+
+			if tc.expectError {
+				assert.NotNil(t, err, tc.name)
+				assert.Contains(t, err.Error(), tc.errorKey, tc.name)
+			} else {
+				assert.Nil(t, err, tc.name)
+			}
+		})
+	}
+}
+
+func TestUpgradeValidator_checkNonLiveMigratableVMs_EvictionStrategy(t *testing.T) {
+	strategy := func(s kubevirtv1.EvictionStrategy) *kubevirtv1.EvictionStrategy { return &s }
+	newNode := func(name string) *corev1.Node {
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+	}
+	newVMI := func(name string, es *kubevirtv1.EvictionStrategy) *kubevirtv1.VirtualMachineInstance {
+		return &kubevirtv1.VirtualMachineInstance{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+			Spec:       kubevirtv1.VirtualMachineInstanceSpec{EvictionStrategy: es},
+			Status: kubevirtv1.VirtualMachineInstanceStatus{
+				NodeName: "node1",
+				Phase:    kubevirtv1.Running,
+				Conditions: []kubevirtv1.VirtualMachineInstanceCondition{
+					{Type: kubevirtv1.VirtualMachineInstanceIsMigratable, Status: corev1.ConditionTrue},
+				},
+			},
+		}
+	}
+	newKubeVirt := func(es *kubevirtv1.EvictionStrategy) *kubevirtv1.KubeVirt {
+		return &kubevirtv1.KubeVirt{
+			ObjectMeta: metav1.ObjectMeta{Namespace: util.HarvesterSystemNamespaceName, Name: util.KubeVirtObjectName},
+			Spec:       kubevirtv1.KubeVirtSpec{Configuration: kubevirtv1.KubeVirtConfiguration{EvictionStrategy: es}},
+		}
+	}
+
+	testCases := []struct {
+		name        string
+		kubevirt    *kubevirtv1.KubeVirt
+		vmis        []*kubevirtv1.VirtualMachineInstance
+		expectError bool
+		errorKey    string
+	}{
+		{
+			name:     "VM that KubeVirt live-migrates on drain is allowed",
+			kubevirt: newKubeVirt(nil),
+			vmis:     []*kubevirtv1.VirtualMachineInstance{newVMI("vm1", strategy(kubevirtv1.EvictionStrategyLiveMigrateIfPossible))},
+		},
+		{
+			name:        "VM with eviction strategy None is rejected",
+			kubevirt:    newKubeVirt(nil),
+			vmis:        []*kubevirtv1.VirtualMachineInstance{newVMI("vm1", strategy(kubevirtv1.EvictionStrategyNone))},
+			expectError: true,
+			errorKey:    "default/vm1",
+		},
+		{
+			name:        "VM without eviction strategy and no cluster default is rejected",
+			kubevirt:    newKubeVirt(nil),
+			vmis:        []*kubevirtv1.VirtualMachineInstance{newVMI("vm1", nil)},
+			expectError: true,
+			errorKey:    "default/vm1",
+		},
+		{
+			name:     "VM without eviction strategy uses the cluster default",
+			kubevirt: newKubeVirt(strategy(kubevirtv1.EvictionStrategyLiveMigrate)),
+			vmis:     []*kubevirtv1.VirtualMachineInstance{newVMI("vm1", nil)},
+		},
+		{
+			name:        "missing KubeVirt CR returns an error",
+			vmis:        []*kubevirtv1.VirtualMachineInstance{newVMI("vm1", strategy(kubevirtv1.EvictionStrategyLiveMigrate))},
+			expectError: true,
+			errorKey:    "failed to get KubeVirt",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []runtime.Object{newNode("node1"), newNode("node2")}
+			if tc.kubevirt != nil {
+				objs = append(objs, tc.kubevirt)
+			}
+			for _, vmi := range tc.vmis {
+				objs = append(objs, vmi)
+			}
+			clientset := fake.NewSimpleClientset(objs...)
+			validator := &upgradeValidator{
+				nodes:         fakeclients.NodeCache(clientset.CoreV1().Nodes),
+				vmiCache:      fakeclients.VirtualMachineInstanceCache(clientset.KubevirtV1().VirtualMachineInstances),
+				kubevirtCache: fakeclients.KubeVirtCache(clientset.KubevirtV1().KubeVirts),
+			}
+
+			err := validator.checkNonLiveMigratableVMs()
 
 			if tc.expectError {
 				assert.NotNil(t, err, tc.name)
