@@ -248,6 +248,16 @@ jobs:
         echo "Patching Harvester images to use repo $repo with tag ${{ inputs.build_version}}-${{ env.arch }}"
         task op:harvester-patch-images -- $repo ${{inputs.build_version }}-${{ env.arch }}
 
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+    - name: Create temporary S3 backup target
+      id: backup_target
+      timeout-minutes: 20
+      run: |
+        minio_host=$(yq -e '.networks.mgmt.bridge_ip' "$HOME/harvester-dev/config.yaml")
+        ./scripts/e2e/backup-target.sh start "$minio_host"
+
     - name: Run tests
       env:
         TESTS_REPO: ${{ inputs.harvester_tests_repo }}
@@ -262,7 +272,11 @@ jobs:
         git -C qa-tests log -1 --oneline
         cd qa-tests/harvester_robot_tests/
 
-        cat > .env <<EOF
+        umask 077
+        # Older tests include the entire build context in their Docker image.
+        test_env=$(mktemp "$RUNNER_TEMP/harvester-e2e-env.XXXXXX")
+        trap 'rm -f "$test_env"' EXIT
+        cat > "$test_env" <<EOF
         HARVESTER_OPERATION_STRATEGY="crd"
         CDI_STORAGE_BACKEND="$CDI_STORAGE_BACKEND"
         HARVESTER_ENDPOINT="https://$(yq -e '.vip' "$HOME/harvester-dev/config.yaml")"
@@ -271,15 +285,35 @@ jobs:
 
         OPENSUSE_IMAGE_URL="${{ inputs.artifact_server_url }}/images/openSUSE-Leap-15.6.x86_64-NoCloud.qcow2"
         EOF
+        # Guest data checks use a Harvester node as their SSH jump host.
+        node_key=$(yq -e '.admin.private_key_path' "$HOME/harvester-dev/config.yaml")
+        if [[ "$node_key" != /* ]]; then
+          node_key="$HOME/harvester-dev/$node_key"
+        fi
+        test -s "$node_key"
+        printf 'SSH_PRIVATE_KEY=%q\n' "$(cat -- "$node_key")" >> "$test_env"
+        cat "$E2E_BACKUP_TARGET_ENV" >> "$test_env"
 
         run_tests() {
           local output="$1"; shift
-          ./docker-run.sh --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" -- -p 8 "$@"
+          # SSH reads the key from the environment; Robot must not log its value.
+          ./docker-run.sh --env "$test_env" \
+            --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" \
+            -- -p 8 -v SSH_PRIVATE_KEY:configured "$@"
         }
 
         # Keep going after a failure so every requested run reports results.
         rc=0
         run_tests "${{ env.test_results_dir }}" -i "$TEST_TAGS" || rc=$?
+        # This suite changes backup-target and provisions LVM storage. Keep it
+        # outside the parallel baseline, which also uses both resources.
+        third_party_suite=tests/regression/backup/test_vm_backup_third_party.robot
+        if [[ -f "$third_party_suite" && "$CDI_STORAGE_BACKEND" == lvm ]]; then
+          run_tests "${{ env.test_results_dir }}/third-party-backup" \
+            -f "$third_party_suite" || rc=$?
+        else
+          echo "Skipping third-party backup: requires companion tests and CDI storage lvm"
+        fi
         n=0
         for f in $TEST_FILES; do
           n=$((n + 1))
@@ -287,6 +321,13 @@ jobs:
         done
         exit $rc
     
+    - name: Remove temporary S3 backup target
+      if: ${{ always() && steps.backup_target.outcome != 'skipped' }}
+      timeout-minutes: 3
+      run: |
+        export E2E_MINIO_LOG_DIR="${{ env.test_results_dir }}"
+        ./scripts/e2e/backup-target.sh stop
+
     - name: Upload test results
       if: always()
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
