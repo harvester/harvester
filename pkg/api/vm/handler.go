@@ -1557,12 +1557,12 @@ func getSSHKeysFromVMITemplateSpec(vmitSpec *kubevirtv1.VirtualMachineInstanceTe
 	if vmitSpec == nil {
 		return nil, nil
 	}
-	annos := vmitSpec.ObjectMeta.Annotations
-	if annos == nil {
+	sshNames := vmitSpec.ObjectMeta.Annotations[sshAnnotation]
+	if sshNames == "" {
 		return nil, nil
 	}
 	var sshKeys []string
-	if err := json.Unmarshal([]byte(annos[sshAnnotation]), &sshKeys); err != nil {
+	if err := json.Unmarshal([]byte(sshNames), &sshKeys); err != nil {
 		return nil, err
 	}
 	return sshKeys, nil
