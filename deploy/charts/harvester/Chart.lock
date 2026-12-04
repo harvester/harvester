@@ -10,7 +10,7 @@ dependencies:
   version: 0.4.2
 - name: harvester-network-controller
   repository: https://charts.harvesterhci.io
-  version: 1.11.0-dev.0
+  version: 1.11.0-dev.1
 - name: harvester-networkfs-manager
   repository: https://charts.harvesterhci.io
   version: 1.11.0-dev.0
@@ -21,8 +21,8 @@ dependencies:
   repository: file://dependency_charts/csi-snapshotter
   version: 0.3.1
 - name: longhorn
-  repository: https://charts.longhorn.io
-  version: 1.13.0
+  repository: file://dependency_charts/longhorn-rc
+  version: 1.13.1-rc3
 - name: kube-vip
   repository: https://kube-vip.github.io/helm-charts
   version: 0.11.0
@@ -35,5 +35,5 @@ dependencies:
 - name: harvester-node-manager
   repository: https://charts.harvesterhci.io
   version: 1.11.0-dev.0
-digest: sha256:7b271398f5b84dfea2b04b79776b3ba2acabfeeb1996a692877e3df04e3ec63b
-generated: "2026-10-29T20:16:04.244670304+08:00"
+digest: sha256:9ef41b3db7b99160bf9585f7bb4e56d5c8c2936fb68f6d03664f2759e621d7ed
+generated: "2026-11-27T09:11:29.615713977+08:00"
