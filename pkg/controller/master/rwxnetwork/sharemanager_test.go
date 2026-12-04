@@ -3,6 +3,7 @@ package rwxnetwork
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/yaml"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
@@ -285,7 +287,7 @@ func (e *vipTestEnv) setPod(t *testing.T, pod *corev1.Pod) {
 }
 
 func newTestHostNetworkConfig(readyStatus corev1.ConditionStatus) *networkv1.HostNetworkConfig {
-	return &networkv1.HostNetworkConfig{
+	hnc := &networkv1.HostNetworkConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: HostNetworkConfigName, Labels: map[string]string{util.RWXNetworkManagedLabel: "true"}},
 		Spec: networkv1.HostNetworkConfigSpec{
 			ClusterNetwork: "rwx",
@@ -294,12 +296,21 @@ func newTestHostNetworkConfig(readyStatus corev1.ConditionStatus) *networkv1.Hos
 			HostIPs:        map[string]networkv1.IPAddr{"node-1": "172.16.0.240/24", "node-2": "172.16.0.241/24"},
 		},
 		Status: networkv1.HostNetworkConfigStatus{
-			NodeStatus: map[string]networkv1.HostNetworkConfigNodeStatus{
-				"node-1": {ClusterNetwork: "rwx", VlanID: 2017, Conditions: []networkv1.Condition{{Type: networkv1.Ready, Status: corev1.ConditionTrue}}},
-				"node-2": {ClusterNetwork: "rwx", VlanID: 2017, Conditions: []networkv1.Condition{{Type: networkv1.Ready, Status: readyStatus}}},
-			},
+			NodeStatus: map[string]networkv1.HostNetworkConfigNodeStatus{},
 		},
 	}
+	for node, address := range hnc.Spec.HostIPs {
+		hnc.Status.NodeStatus[node] = networkv1.HostNetworkConfigNodeStatus{
+			Mode:     hostNetworkConfigModeStatic,
+			IPFamily: networkv1.IPFamilyIPv4,
+			Network:  &networkv1.NodeNetworkState{IPv4: string(address)},
+			Conditions: []networkv1.Condition{{
+				Type: networkv1.Ready, Status: corev1.ConditionTrue,
+			}},
+		}
+	}
+	hnc.Status.NodeStatus["node-2"].Conditions[0].Status = readyStatus
+	return hnc
 }
 
 func TestHostNetworkConfigReady(t *testing.T) {
@@ -315,10 +326,25 @@ func TestHostNetworkConfigReady(t *testing.T) {
 		{name: "a node without status", mutate: func(h *networkv1.HostNetworkConfig) {
 			delete(h.Status.NodeStatus, "node-2")
 		}},
-		{name: "a node status for another VLAN", mutate: func(h *networkv1.HostNetworkConfig) {
+		{name: "a node without network status", mutate: func(h *networkv1.HostNetworkConfig) {
 			s := h.Status.NodeStatus["node-2"]
-			s.VlanID = 2018
+			s.Network = nil
 			h.Status.NodeStatus["node-2"] = s
+		}},
+		{name: "a node without an applied IP", mutate: func(h *networkv1.HostNetworkConfig) {
+			h.Status.NodeStatus["node-2"].Network.IPv4 = ""
+		}},
+		{name: "a node with a stale IP", mutate: func(h *networkv1.HostNetworkConfig) {
+			h.Status.NodeStatus["node-2"].Network.IPv4 = "172.16.0.242/24"
+		}},
+		{name: "a node with a stale prefix", mutate: func(h *networkv1.HostNetworkConfig) {
+			h.Status.NodeStatus["node-2"].Network.IPv4 = "172.16.0.241/29"
+		}},
+		{name: "a node without a Ready condition", mutate: func(h *networkv1.HostNetworkConfig) {
+			h.Status.NodeStatus["node-2"].Conditions[0].Type = "Other"
+		}},
+		{name: "a node with unknown readiness", mutate: func(h *networkv1.HostNetworkConfig) {
+			h.Status.NodeStatus["node-2"].Conditions[0].Status = corev1.ConditionUnknown
 		}},
 		{name: "no host IPs", mutate: func(h *networkv1.HostNetworkConfig) { h.Spec.HostIPs = nil }},
 		{name: "being deleted", mutate: func(h *networkv1.HostNetworkConfig) { h.DeletionTimestamp = &metav1.Time{} }},
@@ -333,6 +359,45 @@ func TestHostNetworkConfigReady(t *testing.T) {
 			assert.Equal(t, tt.want, hostNetworkConfigReady(hnc))
 		})
 	}
+}
+
+func TestShareManagerVIPWithHostNetworkStatus(t *testing.T) {
+	// CI reports the applied addresses under network.ipv4, without per-node
+	// clusterNetwork or vlanID. Decode the API payload to catch schema drift.
+	data, err := os.ReadFile("testdata/hostnetworkconfig.yaml")
+	require.NoError(t, err)
+	hnc := &networkv1.HostNetworkConfig{}
+	require.NoError(t, yaml.Unmarshal(data, hnc))
+	require.True(t, hostNetworkConfigReady(hnc))
+
+	const setting = `{
+		"share-storage-network": false,
+		"network": {"clusterNetwork": "cluster-vl", "vlan": 1},
+		"hostIPRange": "192.168.100.240/29",
+		"vipRange": "192.168.100.224/28"
+	}`
+	const address = "192.168.100.5"
+	env := newVIPTestEnv(setting, true, newShareManagerPod(true, rwxNetworkStatus(address)))
+	hostNetworks := env.clientset.NetworkV1beta1().HostNetworkConfigs()
+	hnc.Status.NodeStatus["node3"].Network.IPv4 = "192.168.100.243/24"
+	_, err = hostNetworks.Update(context.TODO(), hnc, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	volume := newRWXVolume("pvc-1")
+	env.reconcile(t, volume)
+	assert.Nil(t, env.service(t, volume.Name))
+
+	hnc.Status.NodeStatus["node3"].Network.IPv4 = string(hnc.Spec.HostIPs["node3"])
+	_, err = hostNetworks.Update(context.TODO(), hnc, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	env.reconcile(t, volume)
+	svc := env.service(t, volume.Name)
+	require.NotNil(t, svc)
+	assert.Equal(t, "192.168.100.224", svc.Spec.LoadBalancerIP)
+	assert.Equal(t, "cluster-vl-br.1", svc.Annotations[kubeVIPServiceInterfaceAnnotation])
+	eps := env.endpointSlice(t, volume.Name)
+	require.NotNil(t, eps)
+	assert.Equal(t, []string{address}, endpointAddrs(eps))
 }
 
 func newRWXVolume(name string) *lhv1beta2.Volume {

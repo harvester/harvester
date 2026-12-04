@@ -10,6 +10,8 @@ on:
     paths:
       - '.github/workflows/e2e-tests.yml'
       - '.github/workflows/e2e-tests-factory.yml'
+      - '.github/scripts/prepare-rwx-e2e.sh'
+      - 'deploy/charts/harvester/templates/networkfs-manager-rbac.yaml'
       - 'cmd/**'
       - 'pkg/**'
       - 'vendor/**'
@@ -47,6 +49,11 @@ on:
         required: false
         default: ""
         type: string
+      rwx_only:
+        description: "Run only the serial RWX resiliency suite"
+        required: false
+        default: false
+        type: boolean
       cdi_storage:
         description: "CDI test storage backend (none disables automatic preparation)"
         required: false
@@ -66,6 +73,7 @@ jobs:
       tests_branch: ${{ steps.tests_src.outputs.branch }}
       test_tags: ${{ steps.tests_src.outputs.tags }}
       test_files: ${{ steps.tests_src.outputs.files }}
+      rwx_only: ${{ steps.tests_src.outputs.rwx_only }}
       cdi_storage: ${{ steps.tests_src.outputs.cdi_storage }}
     steps:
     - name: Checkout code
@@ -83,6 +91,7 @@ jobs:
     #   E2E-Tests-Branch: <branch>
     #   E2E-Tests-Tags: <tag>, ...         run together with pr-baseline
     #   E2E-Tests-Files: tests/<path>, ... each runs after pr-baseline
+    #   E2E-Tests-RWX-Only: true          run only RWX while debugging
     #   E2E-Tests-CDI-Storage: none       disable CDI storage setup (default: lvm)
     - name: Resolve E2E tests settings
       id: tests_src
@@ -93,6 +102,7 @@ jobs:
         BRANCH: ${{ inputs.harvester_tests_branch }}
         TAGS: ${{ inputs.extra_test_tags }}
         FILES: ${{ inputs.extra_test_files }}
+        RWX_ONLY: ${{ inputs.rwx_only || false }}
         CDI_STORAGE: ${{ inputs.cdi_storage || 'lvm' }}
       run: |
         set -euo pipefail
@@ -103,6 +113,7 @@ jobs:
         branch="$BRANCH"
         tags="$TAGS"
         files="$FILES"
+        rwx_only="$RWX_ONLY"
         cdi_storage="$CDI_STORAGE"
         if [ -n "$PR_NUMBER" ]; then
           # Fetch the body live so that editing the PR description and
@@ -115,7 +126,16 @@ jobs:
           v=$(pr_value E2E-Tests-Branch); branch="${v:-$branch}"
           v=$(pr_value E2E-Tests-Tags); tags="${v:-$tags}"
           v=$(pr_value E2E-Tests-Files); files="${v:-$files}"
+          v=$(pr_value E2E-Tests-RWX-Only); rwx_only="${v:-$rwx_only}"
           v=$(pr_value E2E-Tests-CDI-Storage); cdi_storage="${v:-$cdi_storage}"
+        fi
+
+        case "$rwx_only" in
+          true|false) ;;
+          *) fail "Invalid E2E RWX-only setting: $rwx_only (expected true or false)" ;;
+        esac
+        if [ "$rwx_only" = true ] && [ -n "$tags$files" ]; then
+          fail "RWX-only cannot be combined with extra test tags or files"
         fi
 
         case "$cdi_storage" in
@@ -133,6 +153,7 @@ jobs:
         # Robot Framework matches tags case-insensitively; lowercasing
         # keeps a tag from containing the OR operator.
         include="pr-baseline"
+        [ "$rwx_only" = false ] || include="rwx-resiliency"
         while read -r t; do
           grep -Eqx '[A-Za-z0-9_.-]+' <<<"$t" || fail "Invalid E2E test tag: $t"
           include="${include}OR${t,,}"
@@ -150,6 +171,7 @@ jobs:
           echo "branch=$branch"
           echo "tags=$include"
           echo "files=${test_files[*]}"
+          echo "rwx_only=$rwx_only"
           echo "cdi_storage=$cdi_storage"
         } >> "$GITHUB_OUTPUT"
         {
@@ -176,4 +198,5 @@ jobs:
       harvester_tests_branch: ${{ needs.configure_input_vars.outputs.tests_branch }}
       test_tags: ${{ needs.configure_input_vars.outputs.test_tags }}
       test_files: ${{ needs.configure_input_vars.outputs.test_files }}
+      rwx_only: ${{ needs.configure_input_vars.outputs.rwx_only == 'true' }}
       cdi_storage: ${{ needs.configure_input_vars.outputs.cdi_storage }}

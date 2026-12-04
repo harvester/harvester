@@ -39,6 +39,11 @@ on:
           required: false
           default: ""
           type: string
+        rwx_only:
+          description: "Run only the serial RWX resiliency suite"
+          required: false
+          default: false
+          type: boolean
         cdi_storage:
           description: "CDI test storage backend: lvm (default) or none"
           required: false
@@ -248,16 +253,17 @@ jobs:
         echo "Patching Harvester images to use repo $repo with tag ${{ inputs.build_version}}-${{ env.arch }}"
         task op:harvester-patch-images -- $repo ${{inputs.build_version }}-${{ env.arch }}
 
-    - name: Run tests
+    - name: Set up Helm
+      uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+      with:
+        version: v3.20.0
+
+    - name: Prepare tests
       env:
         TESTS_REPO: ${{ inputs.harvester_tests_repo }}
         TESTS_BRANCH: ${{ inputs.harvester_tests_branch }}
-        TEST_TAGS: ${{ inputs.test_tags }}
-        TEST_FILES: ${{ inputs.test_files }}
         CDI_STORAGE_BACKEND: ${{ inputs.cdi_storage }}
       run: |
-        echo "Running E2E tests"
-
         git clone --depth 1 ${TESTS_BRANCH:+--branch "$TESTS_BRANCH"} "$TESTS_REPO" qa-tests
         git -C qa-tests log -1 --oneline
         cd qa-tests/harvester_robot_tests/
@@ -272,25 +278,44 @@ jobs:
         OPENSUSE_IMAGE_URL="${{ inputs.artifact_server_url }}/images/openSUSE-Leap-15.6.x86_64-NoCloud.qcow2"
         EOF
 
-        run_tests() {
-          local output="$1"; shift
-          ./docker-run.sh --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" -- -p 8 "$@"
-        }
+        export LAB_CONFIG="$HOME/harvester-dev/config.yaml"
+        export KUBECONFIG="$HOME/harvester-dev/kubeconfig"
+        export TESTS_DIR="$GITHUB_WORKSPACE/qa-tests"
+        export TEST_RESULTS_DIR="${{ env.test_results_dir }}/rwx-resiliency"
+        bash "$GITHUB_WORKSPACE/.github/scripts/prepare-rwx-e2e.sh"
 
-        # Keep going after a failure so every requested run reports results.
-        rc=0
-        run_tests "${{ env.test_results_dir }}" -i "$TEST_TAGS" || rc=$?
-        n=0
-        for f in $TEST_FILES; do
-          n=$((n + 1))
-          run_tests "${{ env.test_results_dir }}/extra-$n" -f "$f" || rc=$?
+    - name: Run tests
+      env:
+        TEST_TAGS: ${{ inputs.test_tags }}
+        TEST_FILES: ${{ inputs.test_files }}
+        RWX_ONLY: ${{ inputs.rwx_only }}
+      run: |
+        cd qa-tests/harvester_robot_tests
+        if [ "$RWX_ONLY" = true ]; then
+          exec ./docker-run.sh --kubeconfig "$HOME/harvester-dev/kubeconfig" \
+            --output "${{ env.test_results_dir }}/rwx-resiliency" -- -i rwx-resiliency
+        fi
+        args=(-p 8 -E -i "$TEST_TAGS")
+        for file in $TEST_FILES; do
+          args+=(-F "$file")
         done
-        exit $rc
-    
+        ./docker-run.sh --kubeconfig "$HOME/harvester-dev/kubeconfig" \
+          --output "${{ env.test_results_dir }}" -- "${args[@]}"
+
     - name: Upload test results
       if: always()
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: test_results_${{ github.run_number }}-${{ github.run_attempt }}
-        path: ${{ env.test_results_dir }}
+        path: |
+          ${{ env.test_results_dir }}
+          !${{ env.test_results_dir }}/rwx-resiliency/**
+        if-no-files-found: warn
+
+    - name: Upload RWX results
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: rwx_results_${{ github.run_number }}-${{ github.run_attempt }}
+        path: ${{ env.test_results_dir }}/rwx-resiliency
         if-no-files-found: warn
