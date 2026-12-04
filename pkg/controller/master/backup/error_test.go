@@ -127,9 +127,15 @@ func TestRestorePreservesFailure(t *testing.T) {
 					require.ErrorIs(t, h.reconcileRestore(client.current), failure)
 				}
 				require.True(t, h.vmro.IsFailed(client.current))
+				var checked int
 				for _, condition := range client.current.Status.Conditions {
-					require.Contains(t, condition.Message, failure.Error())
+					if condition.Type == harvesterv1.RestoreConditionProgressing ||
+						condition.Type == harvesterv1.RestoreConditionReady {
+						require.Contains(t, condition.Message, failure.Error())
+						checked++
+					}
 				}
+				require.Equal(t, 2, checked)
 			})
 		}
 	}
