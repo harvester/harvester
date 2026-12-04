@@ -27,6 +27,14 @@ func (f fakeCDIConfigCache) Get(name string) (*cdiv1.CDIConfig, error) {
 	return f.config, nil
 }
 
+func TestMinFilesystemTargetSize(t *testing.T) {
+	gi := int64(1024 * 1024 * 1024)
+	mi := int64(1024 * 1024)
+	assert.Equal(t, 1150*mi, MinFilesystemTargetSize(gi, 0.06))
+	assert.Equal(t, int64(104267)*mi, MinFilesystemTargetSize(96*gi, 0.06))
+	assert.Equal(t, 1024*mi+64*mi, MinFilesystemTargetSize(gi, 0))
+}
+
 func TestValidateFilesystemTargetCapacity(t *testing.T) {
 	block := corev1.PersistentVolumeBlock
 	fs := corev1.PersistentVolumeFilesystem
@@ -85,40 +93,47 @@ func TestValidateFilesystemTargetCapacity(t *testing.T) {
 			cache:       fakeCDIConfigCache{config: cdiConfig},
 			entry:       source(&block, "1Gi"),
 			target:      target(&fs, "netapp-nfs", "1Gi"),
-			errContains: "a Filesystem volume of at least 1090Mi",
+			errContains: "a Filesystem volume of at least 1150Mi",
 		},
 		{
 			name:        "Filesystem target with unset volumeMode is treated as Filesystem",
 			cache:       fakeCDIConfigCache{config: cdiConfig},
 			entry:       source(&block, "96Gi"),
 			target:      target(nil, "netapp-nfs", "96Gi"),
-			errContains: "keeps 6.0% of its size",
+			errContains: "(6.0% for storage class netapp-nfs)",
 		},
 		{
 			name:   "Filesystem target large enough for the overhead passes",
 			cache:  fakeCDIConfigCache{config: cdiConfig},
 			entry:  source(&block, "1Gi"),
-			target: target(&fs, "netapp-nfs", "1090Mi"),
+			target: target(&fs, "netapp-nfs", "1150Mi"),
+		},
+		{
+			name:        "Filesystem target sized like CDI without the margin is rejected",
+			cache:       fakeCDIConfigCache{config: cdiConfig},
+			entry:       source(&block, "1Gi"),
+			target:      target(&fs, "netapp-nfs", "1138166334"),
+			errContains: "a Filesystem volume of at least 1150Mi",
 		},
 		{
 			name:   "per storage class overhead overrides the global value",
 			cache:  fakeCDIConfigCache{config: cdiConfig},
 			entry:  source(&block, "1Gi"),
-			target: target(&fs, "thin-nfs", "1035Mi"),
+			target: target(&fs, "thin-nfs", "1099Mi"),
 		},
 		{
 			name:        "invalid per storage class overhead falls back to the global value",
 			cache:       fakeCDIConfigCache{config: cdiConfig},
 			entry:       source(&block, "1Gi"),
-			target:      target(&fs, "bad", "1035Mi"),
-			errContains: "keeps 6.0% of its size",
+			target:      target(&fs, "bad", "1099Mi"),
+			errContains: "(6.0% for storage class bad)",
 		},
 		{
 			name:        "missing CDIConfig falls back to the CDI default",
 			cache:       fakeCDIConfigCache{},
 			entry:       source(&block, "1Gi"),
 			target:      target(&fs, "netapp-nfs", "1Gi"),
-			errContains: "keeps 5.5% of its size",
+			errContains: "(5.5% for storage class netapp-nfs)",
 		},
 		{
 			name:   "Filesystem source is not checked",
