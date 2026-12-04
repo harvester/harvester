@@ -1,0 +1,17 @@
+# MinIO's community distribution is source-only. Pin the final release containing
+# the fixes in RELEASE.2025-10-15T17-29-55Z instead of relying on removed images.
+FROM registry.suse.com/bci/golang:1.26 AS builder
+
+ADD --checksum=sha256:45521908307306e925c98d629e1c17d78c8b72b6ee242b1bfb1409f7d8ee5841 \
+    https://codeload.github.com/minio/minio/tar.gz/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a /tmp/minio.tar.gz
+WORKDIR /src
+RUN tar -xzf /tmp/minio.tar.gz --strip-components=1
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/minio .
+
+FROM scratch
+COPY --from=builder /out/minio /minio
+COPY --from=builder /src/LICENSE /licenses/minio/LICENSE
+EXPOSE 9000
+ENTRYPOINT ["/minio"]
