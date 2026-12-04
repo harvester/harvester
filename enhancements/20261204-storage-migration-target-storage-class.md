@@ -1,0 +1,185 @@
+# Storage Migration: Create the Target Volume From a Storage Class
+
+## Summary
+
+Online storage migration (HEP [20260224-storage-migration](./20260224-storage-migration.md), v1.8.0) requires the user to create an empty target volume before starting a migration, with a size they have to guess. This proposal lets the user pick only a target **storage class** for each volume of a VM. Harvester then creates the target volume with the right volume mode, access modes, and a safe size, migrates the volumes one at a time, optionally deletes the source volumes, and reports failures on the VM instead of retrying silently forever.
+
+A front-end-only version already exists (harvester/harvester-ui-extension#1284). It creates the PVC in the browser and calls the existing action. Building it showed which parts belong on the server; those lessons drive this design (see [Lessons From the UI-Only Version](#lessons-from-the-ui-only-version)).
+
+### Related Issues
+
+- https://github.com/harvester/harvester/issues/10387 (this enhancement)
+- https://github.com/harvester/harvester/issues/10361 (create the volume automatically)
+- https://github.com/harvester/harvester/issues/12538 (same-size Filesystem target retries forever; webhook fix https://github.com/harvester/harvester/pull/12539)
+- https://github.com/harvester/harvester/issues/12542 (Epic: storage migration hardening)
+- https://github.com/harvester/harvester-ui-extension/pull/1284 (UI-only version)
+
+## Motivation
+
+- **The target size is easy to get wrong.** KubeVirt stores a Filesystem volume as a `disk.img` file sized to the free space left after the filesystem metadata and its `MinimumReservePVCBytes` reserve. A Filesystem target of the same size as a Block source is therefore always too small, and the migration fails and retries forever (#12538). The minimum depends on the target's filesystem overhead, which users cannot be expected to know.
+- **Two manual steps in two places.** Users create the volume on the Volumes page, then start the migration from the VM page. On the Volumes page, the volume mode for non-Longhorn classes defaults to Block (even for NFS), so the target can stay Pending.
+- **One volume at a time, by hand.** Moving a VM with several volumes to a new array means repeating the flow per volume and waiting for each one.
+- **Failures are easy to miss.** The reason appears only as one `Migrated` event among many `MigrationBackoff` rows. The original HEP planned to surface the failure reason in the VM status; that is not implemented yet.
+
+### Lessons From the UI-Only Version
+
+Building and testing harvester/harvester-ui-extension#1284 on a v1.10.0-rc4 cluster (Longhorn, NetApp ONTAP NFS, and Ceph RBD) showed:
+
+1. **The volume mode and access modes come from CDI's `StorageProfile`.** The first `claimPropertySets` entry is CDI's preference (for example, `Filesystem` + `ReadWriteMany` for `ontap-nas`, `Block` + `ReadWriteMany` for Longhorn). This works well, but StorageProfiles and `CDIConfig` are cluster-scoped, so namespace-scoped users may not be able to read them. The UI has to fall back to guesses; the server does not.
+2. **Size rule:** `source × (1 + CDI filesystem overhead) + 64 MiB` for Filesystem targets, and the source size for Block targets. `source × (1 + overhead)` is CDI's own sizing. The 64 MiB margin is needed because ext4 has a fixed cost: on a 1Gi source, a Longhorn ext4 volume of `1Gi × 1.06` leaves 1,071,812,608 bytes free, which is too little. The webhook in #12539 enforces this rule.
+3. **Blank DataVolume targets do not work.** A blank DataVolume (the `storage` API) gets the right mode and an enlarged PVC, but CDI pre-creates `disk.img` 1 MiB smaller than the request, and KubeVirt reuses that file as the migration target. The migration then fails the same way as #12538. **The target must be a plain PVC** (or a DataVolume that does not pre-create an image).
+4. **A larger target grows the guest disk.** KubeVirt sizes `disk.img` to the whole Filesystem volume, so after the next restart the guest sees the larger size. That is useful when moving to a bigger array, but it must be visible to the user.
+5. **Create-then-migrate in the browser is not atomic.** If the action fails after the PVC was created, the browser must delete it again, and a closed tab leaves an orphan. Chained migrations also grow names (`vm-disk-0-netapp-nfs-harvester-longhorn-…`).
+6. **The existing `volumeClaimTemplates` bookkeeping works.** After each migration, the VM annotation points at the new PVC with its new size and storage class, so backups and later edits see the right volume.
+
+### Goals
+
+- The user selects a target storage class (and optionally a size) per volume; Harvester creates the target PVC.
+- Volume mode and access modes follow the storage class's StorageProfile, with a per-volume override.
+- The default and minimum sizes follow the rule above; larger sizes are allowed and shown as a guest disk expansion.
+- Several volumes of one VM can be queued in one request and migrate one after another.
+- Optionally delete each source volume after its migration succeeds.
+- Show the failure reason on the VM, and stop retrying after repeated identical failures.
+- Keep the current API (`sourceVolume` + `targetVolume`) working unchanged.
+
+### Non-goals
+
+- Cross-cluster storage migration.
+- Shrinking volumes.
+- Offline (VM powered-off) migration changes.
+- Changing KubeVirt's volume migration behavior. Upstream improvements, such as failing fast instead of tolerating a smaller target (`ToleratedSmallPV`), are tracked separately.
+
+## Proposal
+
+### User Stories
+
+#### Story 1: Move a VM to NFS storage
+
+Before: the user creates a 96Gi volume on the NFS storage class, starts Storage Migration, and the migration never completes because the Filesystem target is smaller than the 96Gi Block source (#12538).
+
+After: the user selects **Storage Migration**, picks the NFS storage class for `disk-0`, and keeps the prefilled 102Gi. Harvester creates a Filesystem/RWX volume of that size and migrates it.
+
+#### Story 2: Move all volumes of a VM to a new array
+
+Before: three volumes, three manual volume creations, three migrations started one by one, then three source volumes deleted by hand.
+
+After: the user selects the new storage class for all three volumes, ticks **Delete the source volumes after migration**, and applies once. Harvester migrates the volumes in order and deletes each source after its migration succeeds.
+
+#### Story 3: Namespace-scoped user
+
+Before (UI-only version): a project member cannot read StorageProfiles or CDIConfig, so the UI falls back to guessing the volume mode and overhead.
+
+After: the server resolves the volume mode, access modes, and size, so the result does not depend on the user's permissions.
+
+### User Experience In Detail
+
+**VM actions > Storage Migration** opens a dialog with one row per PVC volume of the VM:
+
+| Volume | Current (class / mode / size) | Target |
+|---|---|---|
+| disk-0 | longhorn / Block / 96Gi | New volume in `[netapp-nfs ▼]`, size `[102Gi]` |
+| disk-1 | longhorn / Block / 10Gi | Keep (no migration) |
+| data | ceph-rbd / Block / 50Gi | Existing volume `[pick an unattached PVC ▼]` |
+
+- **New volume** (default): the dialog shows the volume mode and access modes the storage class will use, and the minimum size. A size above the minimum shows "The guest sees the larger disk after its next restart."
+- **Existing volume**: today's behavior, with the webhook's minimum-size check (#12539).
+- Checkbox: **Delete the source volumes after a successful migration** (off by default).
+- Apply queues all selected rows. The VM page shows per-volume progress (Pending, Migrating, Done, Failed) while the queue runs.
+- A **Migrate to Storage Class** action on the Volumes page opens the same dialog with only that volume selected.
+- While a migration is failing, the VM page shows a banner with the failure reason (from the latest `VirtualMachineInstanceMigration`) and a **Cancel Storage Migration** button.
+
+### API changes
+
+#### `storageMigration` action input
+
+The current input stays valid:
+
+```json
+{"sourceVolume": "disk-0", "targetVolume": "existing-pvc"}
+```
+
+New optional fields, single volume:
+
+```json
+{"sourceVolume": "disk-0", "targetStorageClass": "netapp-nfs", "targetSize": "102Gi"}
+```
+
+Several volumes:
+
+```json
+{
+  "volumes": [
+    {"sourceVolume": "disk-0", "targetStorageClass": "netapp-nfs"},
+    {"sourceVolume": "data", "targetVolume": "existing-pvc"}
+  ],
+  "deleteSourceAfterMigration": true
+}
+```
+
+- Exactly one of `targetVolume` or `targetStorageClass` per volume.
+- `targetSize` (optional): defaults to the minimum size; smaller values are rejected.
+- `targetVolumeMode` and `targetAccessModes` (optional): override the StorageProfile preference.
+
+#### `harvesterhci.io/volumeClaimTemplates` annotation
+
+`VolumeClaimTemplateEntry` gains optional fields, so a queued request survives controller restarts:
+
+```go
+type VolumeClaimTemplateEntry struct {
+	corev1.PersistentVolumeClaim `json:",inline"`
+	TargetVolume                 string `json:"targetVolume,omitempty"`
+	// New: request a target created by Harvester
+	TargetStorageClass string                       `json:"targetStorageClass,omitempty"`
+	TargetSize         *resource.Quantity           `json:"targetSize,omitempty"`
+	TargetVolumeMode   *corev1.PersistentVolumeMode `json:"targetVolumeMode,omitempty"`
+	TargetAccessModes  []corev1.PersistentVolumeAccessMode `json:"targetAccessModes,omitempty"`
+	DeleteSource       bool                         `json:"deleteSource,omitempty"`
+}
+```
+
+Entries are processed in annotation order. Only one entry has `targetVolume` set at a time, which preserves today's "one migration at a time" rule.
+
+#### VM conditions
+
+- `StorageMigrationFailing`: `True` while the latest volume migration attempt failed; `message` holds the `VirtualMachineInstanceMigration` failure reason and `reason` a short code (for example, `DestinationTooSmall`).
+- `StorageMigrationStopped`: set when Harvester stops retrying (see below).
+
+## Design
+
+### Implementation Overview
+
+1. **Action handler** (`pkg/api/vm`): validates the input and writes the queue into the annotation. It does not create PVCs, so the request is a single VM update and cannot leave orphans.
+2. **Target resolver** (new VM controller handler): for the first queued entry without `targetVolume`:
+   - reads the StorageProfile of `targetStorageClass` (first `claimPropertySets` entry, unless overridden) and the CDI filesystem overhead (`CDIConfig`);
+   - computes the size: the source size for Block, `source × (1 + overhead) + 64 MiB` for Filesystem, or `targetSize` if it is larger;
+   - creates a **plain PVC** (never a blank DataVolume, see lesson 3) named `<vm>-<volume>-<random>` like other VM volumes, labelled `harvesterhci.io/vmName` and `harvesterhci.io/storageMigrationSource=<source>`;
+   - sets `targetVolume` on the entry. The existing `SetTargetVolumeStrategy` flow then starts the migration unchanged.
+3. **Completion** (`CleanupTargetVolumeAnnotation`): after a successful migration, if `deleteSource` is set, deletes the source PVC once no launcher pod uses it (see #12132 and #12470), then moves to the next queued entry.
+4. **Failure tracking**: a handler on `VirtualMachineInstanceMigration` updates `StorageMigrationFailing` with the failure reason. After `N` consecutive failures with the same reason (default 3, configurable through a setting), it runs the existing cancel logic (spec back to the source, `targetVolume` cleared), keeps the target PVC for inspection, and sets `StorageMigrationStopped`. This also avoids the `ManualRecoveryRequired` state that a stop during the loop causes today.
+5. **Webhook**: the size check from #12539 also applies to resolved targets, and the handler validates `targetStorageClass` exists and is not internal.
+6. **UI**: the dialog from harvester-ui-extension#1284 gains multi-volume rows and sends `targetStorageClass` when the cluster supports it (new feature flag); on older clusters it keeps creating the PVC in the browser.
+
+### Test plan
+
+- Unit tests: input validation, size computation (Block, Filesystem, override, per-class overhead), queue ordering, failure counting.
+- Robot tests (harvester/tests):
+  - Longhorn Block → NFS Filesystem via `targetStorageClass`: target is Filesystem/RWX with the minimum size, data intact.
+  - Two volumes queued with `deleteSourceAfterMigration`: both migrate in order, and both sources are deleted.
+  - Existing-volume request keeps working.
+  - A target that keeps failing (for example, a storage class with an artificially high overhead disabled): the condition shows the reason, and the migration stops after `N` attempts with the VM running on the source.
+- Manual: namespace-scoped user creates a migration with `targetStorageClass`.
+
+### Upgrade strategy
+
+- The annotation change is additive; existing entries keep working.
+- Clusters upgraded with a migration in progress continue with `targetVolume` as today.
+- The UI uses the new fields only behind a feature flag for the new release; older clusters keep the UI-only flow.
+
+## Note
+
+Open questions for reviewers:
+
+- Should the created target PVC get an owner reference to the VM, or only labels (current proposal, matching other VM volumes)?
+- Default `N` for stopping retries, and whether to expose it as a setting.
+- `WaitForFirstConsumer` storage classes: the PVC binds when the migration target pod starts; confirm KubeVirt handles this for volume migration on all supported CSI drivers.
+- Source deletion when VM backups or snapshots still reference the source volume.
