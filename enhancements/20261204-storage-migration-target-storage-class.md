@@ -69,7 +69,7 @@ After: the user selects the new storage class for all three volumes, ticks **Del
 
 Before (UI-only version): a project member cannot read StorageProfiles or CDIConfig, so the UI falls back to guessing the volume mode and overhead.
 
-After: the server resolves the volume mode, access modes, and size, so the result does not depend on the user's permissions.
+After: the server resolves the volume mode, access modes, and size, both for the preview before Apply and for the created volume, so the result does not depend on the user's read access to cluster-scoped CDI objects.
 
 ### User Experience In Detail
 
@@ -81,9 +81,9 @@ After: the server resolves the volume mode, access modes, and size, so the resul
 | disk-1 | longhorn / Block / 10Gi | Keep (no migration) |
 | data | ceph-rbd / Block / 50Gi | Existing volume `[pick an unattached PVC ▼]` |
 
-- **New volume** (default): the dialog shows the volume mode and access modes the storage class will use, and the minimum size. A size above the minimum shows "The guest sees the larger disk after its next restart."
+- **New volume** (default): the dialog shows the volume mode and access modes the storage class will use, and the minimum size. It gets them from the `storageMigrationTargetPreview` action (see [API changes](#api-changes)), so they are correct even for users who cannot read StorageProfiles or `CDIConfig`. On clusters without that action, the dialog falls back to reading the objects directly, as harvester-ui-extension#1284 does. A size above the minimum shows "The guest sees the larger disk after its next restart."
 - **Existing volume**: today's behavior, with the webhook's minimum-size check (#12539).
-- Checkbox: **Delete the source volumes after a successful migration** (off by default).
+- Checkbox: **Delete the source volumes after a successful migration** (off by default). It is shown only when the user may delete volumes in the namespace.
 - Apply queues all selected rows. The VM page shows per-volume progress (Pending, Migrating, Done, Failed) while the queue runs.
 - A **Migrate to Storage Class** action on the Volumes page opens the same dialog with only that volume selected.
 - While a migration is failing, the VM page shows a banner with the failure reason (from the latest `VirtualMachineInstanceMigration`) and a **Cancel Storage Migration** button.
@@ -119,25 +119,75 @@ Several volumes:
 - Exactly one of `targetVolume` or `targetStorageClass` per volume.
 - `targetSize` (optional): defaults to the minimum size; smaller values are rejected.
 - `targetVolumeMode` and `targetAccessModes` (optional): override the StorageProfile preference.
+- Submitting a request for a volume whose request is `Stopped` replaces it, which is how the user retries.
+
+**Authorization.** The action already requires permission to update the VM. Because the controller later creates and deletes PVCs with its own service account, the handler also checks the requesting user with `SubjectAccessReview`s when the action is submitted, like the existing validators do:
+
+- `create persistentvolumeclaims` in the VM namespace for each `targetStorageClass` entry;
+- `delete persistentvolumeclaims` in the VM namespace, for each source volume, when `deleteSourceAfterMigration` is set.
+
+If a check fails, the whole request is rejected with `403 Forbidden` and nothing is queued. The handler does not silently drop the deletion, so a request never does less than the user asked for without telling them. The requesting user is recorded in the request for auditing.
+
+#### `storageMigrationTargetPreview` action
+
+A read-only action on the VM, with the same permission as `storageMigration`, that the dialog calls before Apply:
+
+Input:
+
+```json
+{"sourceVolume": "disk-0", "targetStorageClass": "netapp-nfs"}
+```
+
+Output:
+
+```json
+{"volumeMode": "Filesystem", "accessModes": ["ReadWriteMany"], "filesystemOverhead": "0.06", "minimumSize": "104267Mi"}
+```
+
+The server reads the StorageProfile and `CDIConfig` with its own credentials and returns only the derived values, so namespace-scoped users get the same preview as administrators without being granted read access to cluster-scoped CDI objects. It uses the same code as the target resolver, so the preview and the created volume always agree.
 
 #### `harvesterhci.io/volumeClaimTemplates` annotation
 
-`VolumeClaimTemplateEntry` gains optional fields, so a queued request survives controller restarts:
+`VolumeClaimTemplateEntry` keeps `targetVolume` with its current meaning, the target of the migration that is **active** now, so the existing `SetTargetVolumeStrategy` and `CleanupTargetVolumeAnnotation` logic stays unchanged. Queued and stopped requests live in a new `migrationRequest` field, so every request, including several existing target PVCs, survives controller restarts:
 
 ```go
 type VolumeClaimTemplateEntry struct {
 	corev1.PersistentVolumeClaim `json:",inline"`
-	TargetVolume                 string `json:"targetVolume,omitempty"`
-	// New: request a target created by Harvester
-	TargetStorageClass string                       `json:"targetStorageClass,omitempty"`
-	TargetSize         *resource.Quantity           `json:"targetSize,omitempty"`
-	TargetVolumeMode   *corev1.PersistentVolumeMode `json:"targetVolumeMode,omitempty"`
+	// Target of the active migration (unchanged)
+	TargetVolume string `json:"targetVolume,omitempty"`
+	// New: queued, creating, active, or stopped request for this volume
+	MigrationRequest *StorageMigrationRequest `json:"migrationRequest,omitempty"`
+}
+
+type StorageMigrationRequestState string
+
+const (
+	RequestQueued   StorageMigrationRequestState = "Queued"   // waiting for its turn
+	RequestCreating StorageMigrationRequestState = "Creating" // target PVC name recorded, PVC being created
+	RequestActive   StorageMigrationRequestState = "Active"   // TargetVolume set, migration running
+	RequestStopped  StorageMigrationRequestState = "Stopped"  // stopped after repeated failures
+)
+
+type StorageMigrationRequest struct {
+	State StorageMigrationRequestState `json:"state"`
+	// Existing PVC chosen by the user, or the name reserved for a PVC Harvester creates
+	TargetVolume       string                              `json:"targetVolume,omitempty"`
+	TargetStorageClass string                              `json:"targetStorageClass,omitempty"`
+	TargetSize         *resource.Quantity                  `json:"targetSize,omitempty"`
+	TargetVolumeMode   *corev1.PersistentVolumeMode        `json:"targetVolumeMode,omitempty"`
 	TargetAccessModes  []corev1.PersistentVolumeAccessMode `json:"targetAccessModes,omitempty"`
-	DeleteSource       bool                         `json:"deleteSource,omitempty"`
+	DeleteSource       bool                                `json:"deleteSource,omitempty"`
+	RequestedBy        string                              `json:"requestedBy,omitempty"`
+	Failures           int                                 `json:"failures,omitempty"`
+	LastFailureReason  string                              `json:"lastFailureReason,omitempty"`
 }
 ```
 
-Entries are processed in annotation order. Only one entry has `targetVolume` set at a time, which preserves today's "one migration at a time" rule.
+Rules:
+
+- Requests are processed in annotation order. At most one entry is `Creating` or `Active` at a time, which preserves today's "one migration at a time" rule.
+- Only `Queued` requests are picked up. `Stopped` requests stay in the annotation, visible to the user, until they are retried (a new `storageMigration` request for that volume sets them back to `Queued`) or cancelled.
+- `cancelStorageMigration` cancels the active migration as today and removes all `Queued` and `Stopped` requests of the VM.
 
 #### VM conditions
 
@@ -148,30 +198,30 @@ Entries are processed in annotation order. Only one entry has `targetVolume` set
 
 ### Implementation Overview
 
-1. **Action handler** (`pkg/api/vm`): validates the input and writes the queue into the annotation. It does not create PVCs, so the request is a single VM update and cannot leave orphans.
-2. **Target resolver** (new VM controller handler): for the first queued entry without `targetVolume`:
-   - reads the StorageProfile of `targetStorageClass` (first `claimPropertySets` entry, unless overridden) and the CDI filesystem overhead (`CDIConfig`);
-   - computes the size: the source size for Block, `source × (1 + overhead) + 64 MiB` for Filesystem, or `targetSize` if it is larger;
-   - creates a **plain PVC** (never a blank DataVolume, see lesson 3) named `<vm>-<volume>-<random>` like other VM volumes, labelled `harvesterhci.io/vmName` and `harvesterhci.io/storageMigrationSource=<source>`;
-   - sets `targetVolume` on the entry. The existing `SetTargetVolumeStrategy` flow then starts the migration unchanged.
-3. **Completion** (`CleanupTargetVolumeAnnotation`): after a successful migration, if `deleteSource` is set, deletes the source PVC once no launcher pod uses it (see #12132 and #12470), then moves to the next queued entry.
-4. **Failure tracking**: a handler on `VirtualMachineInstanceMigration` updates `StorageMigrationFailing` with the failure reason. After `N` consecutive failures with the same reason (default 3, configurable through a setting), it runs the existing cancel logic (spec back to the source, `targetVolume` cleared), keeps the target PVC for inspection, and sets `StorageMigrationStopped`. This also avoids the `ManualRecoveryRequired` state that a stop during the loop causes today.
-5. **Webhook**: the size check from #12539 also applies to resolved targets, and the handler validates `targetStorageClass` exists and is not internal.
-6. **UI**: the dialog from harvester-ui-extension#1284 gains multi-volume rows and sends `targetStorageClass` when the cluster supports it (new feature flag); on older clusters it keeps creating the PVC in the browser.
+1. **Action handler** (`pkg/api/vm`): validates the input, runs the authorization checks above, and writes the requests into the annotation with state `Queued`. It does not create PVCs, so the request is a single VM update and cannot leave orphans.
+2. **Target resolver** (new VM controller handler): when no entry is `Creating` or `Active`, it takes the first `Queued` request.
+   - For an existing target, it sets the entry's `targetVolume` and the state `Active`.
+   - For a `targetStorageClass` request, it first reserves the name. In one VM update, it writes a generated name `<vm>-<volume>-<random>` (like other VM volumes) into `migrationRequest.targetVolume` and sets the state `Creating`. Only then does it create the PVC with that exact name. A controller restart between the two steps therefore finds the name in the annotation and retries the creation; `AlreadyExists` is accepted when the existing PVC carries the labels `harvesterhci.io/vmName=<vm>` and `harvesterhci.io/storageMigrationSource=<source>`, and is reported as a failure otherwise. No second PVC is created.
+   - The PVC is a **plain PVC** (never a blank DataVolume, see lesson 3). Volume mode and access modes come from the StorageProfile of `targetStorageClass` (first `claimPropertySets` entry, unless overridden). The size is the source size for Block, `source × (1 + overhead) + 64 MiB` for Filesystem (overhead from `CDIConfig`), or `targetSize` if it is larger. The source size is the larger of the source PVC's request and its bound capacity.
+   - Once the PVC exists, it sets the entry's `targetVolume` and the state `Active`. The existing `SetTargetVolumeStrategy` flow then starts the migration unchanged.
+3. **Completion** (`CleanupTargetVolumeAnnotation`): after a successful migration, it clears the request. If `deleteSource` is set, it deletes the source PVC once no launcher pod uses it (see #12132 and #12470). The permission was checked when the request was submitted. Then the resolver moves to the next `Queued` request.
+4. **Failure tracking**: a handler on `VirtualMachineInstanceMigration` updates `StorageMigrationFailing` with the failure reason and counts consecutive identical failures in `migrationRequest.failures`. After `N` such failures (default 3, configurable through a setting), it runs the existing cancel logic (spec back to the source, `targetVolume` cleared), keeps the target PVC for inspection, sets the request state `Stopped`, and sets `StorageMigrationStopped`. Because the resolver only picks `Queued` requests, a stopped request is not resolved again and no new target is created; the queue continues with the next request. This also avoids the `ManualRecoveryRequired` state that a stop during the loop causes today.
+5. **Webhook**: the size check from #12539 also applies to resolved targets, and the handler validates that `targetStorageClass` exists and is not internal.
+6. **UI**: the dialog from harvester-ui-extension#1284 gains multi-volume rows, uses `storageMigrationTargetPreview` for the preview, and sends `targetStorageClass` when the cluster supports it (new feature flag). On older clusters it keeps creating the PVC in the browser.
 
 ### Test plan
 
-- Unit tests: input validation, size computation (Block, Filesystem, override, per-class overhead), queue ordering, failure counting.
+- Unit tests: input validation, authorization checks (missing `create` or `delete` permission rejects the request), preview output, size computation (Block, Filesystem, override, per-class overhead, bound capacity larger than the request), queue ordering with several existing targets, name reservation and adoption after a simulated restart between reservation and creation, failure counting, and stopped requests not being resolved again.
 - Robot tests (harvester/tests):
   - Longhorn Block → NFS Filesystem via `targetStorageClass`: target is Filesystem/RWX with the minimum size, data intact.
   - Two volumes queued with `deleteSourceAfterMigration`: both migrate in order, and both sources are deleted.
   - Existing-volume request keeps working.
-  - A target that keeps failing (for example, a storage class with an artificially high overhead disabled): the condition shows the reason, and the migration stops after `N` attempts with the VM running on the source.
-- Manual: namespace-scoped user creates a migration with `targetStorageClass`.
+  - A target that keeps failing (for example, a same-size Filesystem target with the #12539 check disabled): the condition shows the reason, the migration stops after `N` attempts with the VM running on the source, the request is `Stopped`, and no second target is created. A new request for that volume retries it.
+- Manual: a namespace-scoped user previews and creates a migration with `targetStorageClass`; the same user without `delete persistentvolumeclaims` gets `403` when ticking source deletion.
 
 ### Upgrade strategy
 
-- The annotation change is additive; existing entries keep working.
+- The annotation change is additive (`migrationRequest` is a new optional field); existing entries keep working.
 - Clusters upgraded with a migration in progress continue with `targetVolume` as today.
 - The UI uses the new fields only behind a feature flag for the new release; older clusters keep the UI-only flow.
 
