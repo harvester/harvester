@@ -871,7 +871,17 @@ upgrade_rancher() {
     yq -e e 'del(.rancherImageTag)' values.yaml -i
 
     yq -e e '.image.pullPolicy = "IfNotPresent"' values.yaml -i
-    yq -e e '.image.repository = "rancher/rancher"' values.yaml -i
+  fi
+
+  # Since Rancher v2.16.0, the chart runs the rancher/rancher-server image.
+  # The values of an existing release still carry rancher/rancher. Any other
+  # repository is kept.
+  local rancher_image_repository
+  rancher_image_repository=$(yq e '.image.repository // ""' values.yaml)
+  if [[ -z "$rancher_image_repository" || "$rancher_image_repository" == "rancher/rancher" ]]; then
+    yq -e e '.image.repository = "rancher/rancher-server"' values.yaml -i
+  else
+    echo "Keep the Rancher image repository $rancher_image_repository"
   fi
 
   REPO_RANCHER_VERSION=$REPO_RANCHER_VERSION yq -e e '.image.tag = strenv(REPO_RANCHER_VERSION)' values.yaml -i
@@ -1725,6 +1735,116 @@ annotate_management_cluster_provisioning_administrated() {
   kubectl annotate clusters.management.cattle.io local provisioning.cattle.io/administrated=true --overwrite
 }
 
+# Since Rancher v2.16.0, the planner runs the pre-bootstrap flow for every
+# cluster that is not marked PreBootstrapped, and the Ready condition of a
+# management cluster is a summary of ProbeSucceeded and ControllersRunning.
+# These conditions are only reported by the multi-cluster-management
+# controllers, which do not run in the embedded Rancher. Without them the
+# planner stops delivering plans to the nodes after Rancher is upgraded.
+set_management_cluster_conditions() {
+  local condition_types='["ProbeSucceeded","ControllersRunning","PreBootstrapped"]'
+  local cluster_file="$UPGRADE_TMP_DIR/management-cluster-local.json"
+  mkdir -p "$UPGRADE_TMP_DIR"
+
+  local i=0
+  while [[ "$i" -lt 10 ]]; do
+    i=$((i + 1))
+
+    if ! kubectl get clusters.management.cattle.io local -o json > "$cluster_file"; then
+      echo "Fail to get management cluster 'local', retry..."
+      sleep 3
+      continue
+    fi
+
+    if jq -e --argjson types "$condition_types" \
+      '[.status.conditions[]? | select(.status == "True") | .type] as $ready | $types - $ready | length == 0' \
+      "$cluster_file" > /dev/null; then
+      echo "Management cluster 'local' already has conditions $condition_types"
+      return
+    fi
+
+    echo "Set conditions $condition_types of management cluster 'local' to True"
+    jq --argjson types "$condition_types" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      '.status.conditions = ([.status.conditions[]? | select(.type as $t | $types | index($t) | not)]
+        + ($types | map({type: ., status: "True", lastUpdateTime: $now})))' \
+      "$cluster_file" > "$cluster_file.new"
+    if kubectl replace --subresource=status -f "$cluster_file.new"; then
+      return
+    fi
+
+    echo "Fail to update management cluster 'local', retry..."
+    sleep 3
+  done
+
+  echo "[ERROR] Fail to set conditions of management cluster 'local'."
+  exit 1
+}
+
+# Since Rancher v2.16.0, Rancher removes the VIP from the tls-rancher-internal
+# certificate, and Harvester before this version keeps adding it back. Mark
+# the certificate as static before Rancher is upgraded, so that it stays
+# untouched until the new Harvester serves the VIP with its own certificate.
+freeze_rancher_internal_tls_secret() {
+  if kubectl -n cattle-system get secret tls-harvester-vip &>/dev/null; then
+    echo "Skip freezing cattle-system/tls-rancher-internal, the VIP certificate cattle-system/tls-harvester-vip exists"
+    return
+  fi
+
+  local static
+  static=$(kubectl -n cattle-system get secret tls-rancher-internal -o jsonpath='{.metadata.annotations.listener\.cattle\.io/static}' || true)
+  if [ "$static" = "true" ]; then
+    echo "Skip freezing cattle-system/tls-rancher-internal, it is already static"
+    return
+  fi
+
+  echo "Freeze cattle-system/tls-rancher-internal"
+  kubectl -n cattle-system annotate secret tls-rancher-internal \
+    listener.cattle.io/static=true harvesterhci.io/upgrade-frozen=true --overwrite
+}
+
+# Hand the tls-rancher-internal certificate back to Rancher once the VIP is
+# served with the certificate of Harvester. Rancher only adds its default SANs
+# on start, so it is restarted to issue the certificate again.
+unfreeze_rancher_internal_tls_secret() {
+  # A failed read is retried and not taken as "not frozen", otherwise the
+  # certificate would stay static after the upgrade.
+  local frozen
+  until frozen=$(kubectl -n cattle-system get secret tls-rancher-internal --ignore-not-found -o jsonpath='{.metadata.annotations.harvesterhci\.io/upgrade-frozen}'); do
+    echo "Failed to get secret cattle-system/tls-rancher-internal, retry in 5 seconds"
+    sleep 5
+  done
+  if [ "$frozen" != "true" ]; then
+    echo "Skip unfreezing cattle-system/tls-rancher-internal, it is not frozen by the upgrade"
+    return
+  fi
+
+  # An unreadable or empty TLSStore is not taken as ready, otherwise Rancher
+  # could drop the VIP while traefik still serves the frozen certificate.
+  while [ true ]; do
+    local tls_store_secret=""
+    if ! tls_store_secret=$(kubectl -n cattle-system get tlsstores.traefik.io default -o jsonpath='{.spec.defaultCertificate.secretName}'); then
+      tls_store_secret=""
+    fi
+    if kubectl -n cattle-system get secret tls-harvester-vip &>/dev/null &&
+       [ -n "$tls_store_secret" ] && [ "$tls_store_secret" != "tls-rancher-internal" ]; then
+      echo "The VIP certificate is ready, traefik default certificate: $tls_store_secret"
+      break
+    fi
+    echo "Wait for the VIP certificate cattle-system/tls-harvester-vip, traefik default certificate: $tls_store_secret"
+    sleep 5
+  done
+
+  echo "Unfreeze cattle-system/tls-rancher-internal and restart Rancher"
+  kubectl -n cattle-system annotate secret tls-rancher-internal listener.cattle.io/static-
+  kubectl -n cattle-system rollout restart deployment rancher
+  wait_rollout cattle-system deployment rancher
+  wait_capi_cluster fleet-local local
+
+  # The marker is removed last, so that a retry of the upgrade repeats the
+  # steps above. Rancher may have replaced the secret, which drops it as well.
+  kubectl -n cattle-system annotate secret tls-rancher-internal harvesterhci.io/upgrade-frozen- || true
+}
+
 wait_repo
 detect_repo
 detect_upgrade
@@ -1735,6 +1855,8 @@ skip_restart_rancher_system_agent
 disable_kubevirt_workload_live_migration
 apply_tls_internal_cn_allowed_services_setting
 annotate_management_cluster_provisioning_administrated
+set_management_cluster_conditions
+freeze_rancher_internal_tls_secret
 upgrade_rancher
 patch_local_cluster_details
 update_local_rke_state_secret
@@ -1743,6 +1865,7 @@ upgrade_harvester_cluster_repo
 ensure_ingress_class_name
 apply_extra_nonversion_manifests
 upgrade_harvester
+unfreeze_rancher_internal_tls_secret
 sync_containerd_registry_to_rancher
 wait_longhorn_upgrade
 reuse_vlan_cn

@@ -138,6 +138,8 @@ const (
 
 	BackupTargetSecretName                = "harvester-backup-target-secret"
 	InternalTLSSecretName                 = "tls-rancher-internal"
+	InternalCATLSSecretName               = "tls-rancher-internal-ca"
+	VIPTLSSecretName                      = "tls-harvester-vip"
 	Rke2IngressNginxAppName               = "rke2-ingress-nginx"
 	Rke2TraefikAppName                    = "rke2-traefik"
 	RancherExposeIngressName              = "rancher-expose"
