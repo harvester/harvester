@@ -131,7 +131,7 @@ func TestMigrateOnNodeSchedulingChange(t *testing.T) {
 		vmi             *kubevirtv1.VirtualMachineInstance
 		objects         []runtime.Object
 		expectMigration bool
-		expectEnqueue   bool
+		expectEnqueue   time.Duration
 		expectEvent     string
 	}{
 		{
@@ -216,12 +216,13 @@ func TestMigrateOnNodeSchedulingChange(t *testing.T) {
 			objects: append([]runtime.Object{newTestPod(nil, nil)}, defaultNodes...),
 		},
 		{
-			name: "unfinished migration of the VMI exists: no migration",
+			name: "unfinished migration of the VMI exists: no migration, check again later",
 			vmi:  newTestVMI(nil, pinOther),
 			objects: append([]runtime.Object{
 				newTestPod(nil, nil),
 				newTestVMIM("user-migration", kubevirtv1.MigrationScheduling, false, testNow.Add(-time.Minute)),
 			}, defaultNodes...),
+			expectEnqueue: pendingMigrationRecheckInterval,
 		},
 		{
 			name: "recent node scheduling migration finished: back off and requeue",
@@ -230,7 +231,23 @@ func TestMigrateOnNodeSchedulingChange(t *testing.T) {
 				newTestPod(nil, nil),
 				newTestVMIM("ours-failed", kubevirtv1.MigrationFailed, true, testNow.Add(-2*time.Minute)),
 			}, defaultNodes...),
-			expectEnqueue: true,
+			expectEnqueue: 8 * time.Minute,
+		},
+		{
+			name: "old node scheduling migration failed recently: back off from the failure",
+			vmi:  newTestVMI(nil, pinOther),
+			objects: append([]runtime.Object{
+				newTestPod(nil, nil),
+				func() *kubevirtv1.VirtualMachineInstanceMigration {
+					vmim := newTestVMIM("ours-failed-late", kubevirtv1.MigrationFailed, true, testNow.Add(-20*time.Minute))
+					vmim.Status.PhaseTransitionTimestamps = []kubevirtv1.VirtualMachineInstanceMigrationPhaseTransitionTimestamp{
+						{Phase: kubevirtv1.MigrationScheduling, PhaseTransitionTimestamp: metav1.NewTime(testNow.Add(-20 * time.Minute))},
+						{Phase: kubevirtv1.MigrationFailed, PhaseTransitionTimestamp: metav1.NewTime(testNow.Add(-time.Minute))},
+					}
+					return vmim
+				}(),
+			}, defaultNodes...),
+			expectEnqueue: 9 * time.Minute,
 		},
 		{
 			name: "old node scheduling migration failed: migrate again",
@@ -306,11 +323,7 @@ func TestMigrateOnNodeSchedulingChange(t *testing.T) {
 				assert.Len(t, after.Items, len(before.Items), "expected no new migration")
 			}
 
-			if tc.expectEnqueue {
-				assert.Equal(t, 8*time.Minute, vmiController.enqueuedAfter)
-			} else {
-				assert.Zero(t, vmiController.enqueuedAfter)
-			}
+			assert.Equal(t, tc.expectEnqueue, vmiController.enqueuedAfter)
 
 			select {
 			case event := <-recorder.Events:

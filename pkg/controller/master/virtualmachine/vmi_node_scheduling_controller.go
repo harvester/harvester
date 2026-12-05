@@ -29,6 +29,9 @@ const (
 	// nodeSchedulingMigrationBackoff is the time to wait after a failed node scheduling migration before starting
 	// another one for the same VM, so a migration that keeps failing doesn't start new migrations in a loop.
 	nodeSchedulingMigrationBackoff = 10 * time.Minute
+	// pendingMigrationRecheckInterval is the time to wait before checking a VMI again when another migration of it
+	// hasn't finished yet. Nothing else enqueues the VMI when that migration fails.
+	pendingMigrationRecheckInterval = 30 * time.Second
 
 	eventReasonMigratingForNodeScheduling = "MigratingForNodeScheduling"
 	eventReasonNoNodeForNodeScheduling    = "NoNodeForNodeScheduling"
@@ -105,6 +108,7 @@ func (h *VMINodeSchedulingController) MigrateOnNodeSchedulingChange(id string, v
 		return vmi, nil
 	}
 	if wait < 0 {
+		h.vmiController.EnqueueAfter(vmi.Namespace, vmi.Name, pendingMigrationRecheckInterval)
 		return vmi, nil
 	}
 
@@ -190,8 +194,8 @@ func (h *VMINodeSchedulingController) getLauncherPod(vmi *kubevirtv1.VirtualMach
 
 // migrationPendingOrBackingOff returns a negative duration when a migration of the VMI hasn't finished yet, a
 // positive duration when a node scheduling migration of the VMI failed less than nodeSchedulingMigrationBackoff
-// ago (the time left), and zero when a new migration can start. Succeeded migrations don't delay a new one: the
-// node scheduling may have been changed again since.
+// ago (the time left, counted from the failure), and zero when a new migration can start. Succeeded migrations
+// don't delay a new one: the node scheduling may have been changed again since.
 func (h *VMINodeSchedulingController) migrationPendingOrBackingOff(vmi *kubevirtv1.VirtualMachineInstance) (time.Duration, error) {
 	vmims, err := h.vmimCache.List(vmi.Namespace, labels.Everything())
 	if err != nil {
@@ -212,12 +216,23 @@ func (h *VMINodeSchedulingController) migrationPendingOrBackingOff(vmi *kubevirt
 			continue
 		}
 
-		if left := vmim.CreationTimestamp.Add(nodeSchedulingMigrationBackoff).Sub(h.now()); left > wait {
+		if left := migrationFailedTime(vmim).Add(nodeSchedulingMigrationBackoff).Sub(h.now()); left > wait {
 			wait = left
 		}
 	}
 
 	return wait, nil
+}
+
+// migrationFailedTime returns when a failed migration reached the Failed phase, or its creation time when KubeVirt
+// didn't record the transition.
+func migrationFailedTime(vmim *kubevirtv1.VirtualMachineInstanceMigration) time.Time {
+	for _, transition := range vmim.Status.PhaseTransitionTimestamps {
+		if transition.Phase == kubevirtv1.MigrationFailed && !transition.PhaseTransitionTimestamp.IsZero() {
+			return transition.PhaseTransitionTimestamp.Time
+		}
+	}
+	return vmim.CreationTimestamp.Time
 }
 
 // hasMatchingTargetNode returns whether a schedulable node other than the current one matches the node scheduling
