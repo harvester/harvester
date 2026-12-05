@@ -42,6 +42,12 @@ func newTestLonghornNode(allowScheduling bool, readyStatus lhv1beta2.ConditionSt
 	}
 }
 
+func newTestMarkedLonghornNode(allowScheduling bool, readyStatus lhv1beta2.ConditionStatus, readyReason string) *lhv1beta2.Node {
+	lhNode := newTestLonghornNode(allowScheduling, readyStatus, readyReason)
+	lhNode.Annotations = map[string]string{longhornNodeSchedulingDisabledAnnotation: "true"}
+	return lhNode
+}
+
 func newTestKubernetesNode() *corev1.Node {
 	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: testLonghornNodeName}}
 }
@@ -87,6 +93,7 @@ func TestLonghornNodeCleanup(t *testing.T) {
 		wantDeleted       bool
 		wantAllowSchedule bool
 		wantEnqueuedRetry bool
+		wantMarked        bool
 	}{
 		{
 			name:              "ready node is not touched",
@@ -110,6 +117,7 @@ func TestLonghornNodeCleanup(t *testing.T) {
 			name:              "scheduling is disabled when the Kubernetes node is gone",
 			lhNode:            newTestLonghornNode(true, lhv1beta2.ConditionStatusFalse, lhv1beta2.NodeConditionReasonKubernetesNodeGone),
 			wantAllowSchedule: false,
+			wantMarked:        true,
 		},
 		{
 			name:        "node with scheduling disabled is deleted when the Kubernetes node is gone",
@@ -118,10 +126,35 @@ func TestLonghornNodeCleanup(t *testing.T) {
 		},
 		{
 			name:              "deletion is retried while Longhorn rejects it",
-			lhNode:            newTestLonghornNode(false, lhv1beta2.ConditionStatusFalse, lhv1beta2.NodeConditionReasonKubernetesNodeGone),
+			lhNode:            newTestMarkedLonghornNode(false, lhv1beta2.ConditionStatusFalse, lhv1beta2.NodeConditionReasonKubernetesNodeGone),
 			rejectDeletion:    true,
 			wantAllowSchedule: false,
 			wantEnqueuedRetry: true,
+			wantMarked:        true,
+		},
+		{
+			name:              "scheduling disabled by the controller is enabled again when the host joins again",
+			lhNode:            newTestMarkedLonghornNode(false, lhv1beta2.ConditionStatusTrue, ""),
+			kubernetesNode:    newTestKubernetesNode(),
+			wantAllowSchedule: true,
+		},
+		{
+			name:              "scheduling disabled by the controller is enabled again while Longhorn still reports the node gone",
+			lhNode:            newTestMarkedLonghornNode(false, lhv1beta2.ConditionStatusFalse, lhv1beta2.NodeConditionReasonKubernetesNodeGone),
+			kubernetesNode:    newTestKubernetesNode(),
+			wantAllowSchedule: true,
+		},
+		{
+			name:              "scheduling disabled by an administrator stays disabled when the host joins again",
+			lhNode:            newTestLonghornNode(false, lhv1beta2.ConditionStatusTrue, ""),
+			kubernetesNode:    newTestKubernetesNode(),
+			wantAllowSchedule: false,
+		},
+		{
+			name:              "marked node is not touched while Longhorn has not reported the Kubernetes node gone",
+			lhNode:            newTestMarkedLonghornNode(false, lhv1beta2.ConditionStatusFalse, lhv1beta2.NodeConditionReasonManagerPodDown),
+			wantAllowSchedule: false,
+			wantMarked:        true,
 		},
 	}
 
@@ -147,6 +180,8 @@ func TestLonghornNodeCleanup(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				assert.Equal(t, tc.wantAllowSchedule, lhNode.Spec.AllowScheduling)
+				_, marked := lhNode.Annotations[longhornNodeSchedulingDisabledAnnotation]
+				assert.Equal(t, tc.wantMarked, marked)
 			}
 
 			if tc.wantEnqueuedRetry {
