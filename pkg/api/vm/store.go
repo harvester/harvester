@@ -9,7 +9,10 @@ import (
 	v1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/rancher/wrangler/v3/pkg/schemas/validation"
 	"github.com/rancher/wrangler/v3/pkg/slice"
+	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	ctlkubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
@@ -72,6 +75,10 @@ func (s *vmStore) Delete(request *types.APIRequest, _ *types.APISchema, id strin
 
 	apiObj, err := s.Store.Delete(request, request.Schema, id)
 	if err != nil {
+		// The webhook can still reject the delete, for example when delete protection was
+		// enabled after the check above. Restore the annotation, so that the cleanup controller
+		// does not remove the selected PVCs if the VM is deleted later in another way.
+		s.restoreRemovedPVCs(vm)
 		return types.APIObject{}, apierror.NewAPIError(validation.ServerError, fmt.Sprintf("Failed to remove vm %s/%s, %v", request.Namespace, request.Name, err))
 	}
 
@@ -83,6 +90,34 @@ func (s *vmStore) setRemovedPVCs(vm *kubevirtv1.VirtualMachine, removedPVCs []st
 	vmCopy.Annotations[util.RemovedPVCsAnnotationKey] = strings.Join(removedPVCs, ",")
 	_, err := s.vms.Update(vmCopy)
 	return err
+}
+
+// restoreRemovedPVCs sets the removedPersistentVolumeClaims annotation back to its value in vm.
+// It is best effort: a failure is logged, and the error of the rejected delete is returned.
+func (s *vmStore) restoreRemovedPVCs(vm *kubevirtv1.VirtualMachine) {
+	original, hadAnnotation := vm.Annotations[util.RemovedPVCsAnnotationKey]
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest, err := s.vms.Get(vm.Namespace, vm.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		current, hasAnnotation := latest.Annotations[util.RemovedPVCsAnnotationKey]
+		if hasAnnotation == hadAnnotation && current == original {
+			return nil
+		}
+		vmCopy := latest.DeepCopy()
+		if hadAnnotation {
+			vmCopy.Annotations[util.RemovedPVCsAnnotationKey] = original
+		} else {
+			delete(vmCopy.Annotations, util.RemovedPVCsAnnotationKey)
+		}
+		_, err = s.vms.Update(vmCopy)
+		return err
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		logrus.WithError(err).WithField("vm", util.GetNamespacedName(vm)).
+			Warnf("Failed to restore annotation %s after a rejected delete", util.RemovedPVCsAnnotationKey)
+	}
 }
 
 // vm-import-controller allows golden images to be used natively as pvc with a vm
