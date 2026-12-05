@@ -52,6 +52,10 @@ var (
 		settings.KubeconfigDefaultTokenTTLMinutesSettingName,
 		settings.AdditionalGuestMemoryOverheadRatioName,
 		settings.ClusterPodSecurityStandardSettingName,
+		// Re-apply the gate filter after an upgrade, when the stored value and
+		// hash are unchanged but the KubeVirt version may have made a gate GA,
+		// discontinued it, or removed it. The syncer is idempotent.
+		settings.KubeVirtFeatureGatesSettingName,
 	}
 )
 
