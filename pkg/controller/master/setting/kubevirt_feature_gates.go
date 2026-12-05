@@ -5,6 +5,7 @@ import (
 	"reflect"
 
 	"github.com/sirupsen/logrus"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/settings"
@@ -34,7 +35,11 @@ func (h *Handler) syncKubeVirtFeatureGates(setting *harvesterv1.Setting) error {
 		logrus.Warnf("Skip KubeVirt feature gate %s from setting %s: %v", name, setting.Name, reason)
 	}
 
-	mChart, err := h.managedChartCache.Get(ManagedChartNamespace, HarvesterManagedChartName)
+	// Read the ManagedChart from the API server, not the cache: the no-op paths
+	// below do not write, so a stale cache could report a reset as done while
+	// the stored chart still has the gates. The setting changes rarely, so the
+	// extra read is cheap.
+	mChart, err := h.managedCharts.Get(ManagedChartNamespace, HarvesterManagedChartName, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}

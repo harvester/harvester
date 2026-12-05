@@ -2,6 +2,8 @@ package setting
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"testing"
 
 	fleet "github.com/rancher/fleet/pkg/apis/fleet.cattle.io/v1alpha1"
@@ -12,6 +14,7 @@ import (
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
 	"github.com/harvester/harvester/pkg/settings"
+	"github.com/harvester/harvester/pkg/util"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
 )
 
@@ -179,4 +182,58 @@ func TestSyncKubeVirtFeatureGates(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSyncKubeVirtFeatureGatesResetIgnoresStaleCache(t *testing.T) {
+	// The API server already has the gate, but the cache has not seen that write yet.
+	clientset := fake.NewSimpleClientset(newHarvesterManagedChart(false, map[string]interface{}{
+		kubeVirtAdditionalFeatureGatesKey: []interface{}{"VSOCK"},
+	}))
+	staleCache := fake.NewSimpleClientset(newHarvesterManagedChart(false, nil))
+	h := &Handler{
+		managedCharts:     fakeclients.ManagedChartClient(clientset.ManagementV3().ManagedCharts),
+		managedChartCache: fakeclients.ManagedChartCache(staleCache.ManagementV3().ManagedCharts),
+	}
+	setting := &harvesterv1.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: settings.KubeVirtFeatureGatesSettingName},
+	}
+
+	assert.NoError(t, h.syncKubeVirtFeatureGates(setting))
+
+	updated, err := clientset.ManagementV3().ManagedCharts(ManagedChartNamespace).Get(context.TODO(), HarvesterManagedChartName, metav1.GetOptions{})
+	assert.NoError(t, err)
+	kubeVirtValues, _ := updated.Spec.Values.Data[kubeVirtValuesKey].(map[string]interface{})
+	_, exists := kubeVirtValues[kubeVirtAdditionalFeatureGatesKey]
+	assert.False(t, exists, "a reset must remove the gates stored on the API server")
+}
+
+func TestKubeVirtFeatureGatesSettingResyncsWithUnchangedHash(t *testing.T) {
+	// After an upgrade the stored value and hash are unchanged, but ExpandDisks is GA now.
+	setting := &harvesterv1.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: settings.KubeVirtFeatureGatesSettingName},
+		Value:      "Snapshot,ExpandDisks",
+	}
+	hash := sha256.New224()
+	hash.Write([]byte(setting.Value))
+	setting.Annotations = map[string]string{util.AnnotationHash: fmt.Sprintf("%x", hash.Sum(nil))}
+
+	clientset := fake.NewSimpleClientset(setting, newHarvesterManagedChart(false, map[string]interface{}{
+		kubeVirtAdditionalFeatureGatesKey: []interface{}{"Snapshot", "ExpandDisks"},
+	}))
+	h := &Handler{
+		settings:          fakeclients.HarvesterSettingClient(clientset.HarvesterhciV1beta1().Settings),
+		managedCharts:     fakeclients.ManagedChartClient(clientset.ManagementV3().ManagedCharts),
+		managedChartCache: fakeclients.ManagedChartCache(clientset.ManagementV3().ManagedCharts),
+	}
+	syncers = map[string]syncerFunc{
+		settings.KubeVirtFeatureGatesSettingName: h.syncKubeVirtFeatureGates,
+	}
+
+	_, err := h.settingOnChanged(setting.Name, setting)
+	assert.NoError(t, err)
+
+	updated, err := clientset.ManagementV3().ManagedCharts(ManagedChartNamespace).Get(context.TODO(), HarvesterManagedChartName, metav1.GetOptions{})
+	assert.NoError(t, err)
+	kubeVirtValues, _ := updated.Spec.Values.Data[kubeVirtValuesKey].(map[string]interface{})
+	assert.Equal(t, []interface{}{"Snapshot"}, kubeVirtValues[kubeVirtAdditionalFeatureGatesKey])
 }
