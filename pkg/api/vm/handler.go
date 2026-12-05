@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"strings"
@@ -28,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/selection"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	k8suser "k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/endpoints/request"
@@ -36,6 +36,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/utils/ptr"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	kubevirtmultus "kubevirt.io/kubevirt/pkg/network/multus"
@@ -753,12 +754,12 @@ func (h *vmActionHandler) findMigratableNodes(rw http.ResponseWriter, namespace,
 }
 
 func (h *vmActionHandler) findMigratableNodesByVMI(vmi *kubevirtv1.VirtualMachineInstance) ([]string, error) {
-	nodeFilter, err := h.getNodeSelectorRequirementFromVMI(vmi)
+	required, err := h.getMigrationTargetNodeAffinity(vmi)
 	if err != nil {
 		return nil, err
 	}
 
-	nodes, err := h.nodeCache.List(nodeFilter)
+	nodes, err := h.nodeCache.List(labels.Everything())
 	if err != nil || len(nodes) == 0 {
 		return nil, err
 	}
@@ -771,6 +772,14 @@ func (h *vmActionHandler) findMigratableNodesByVMI(vmi *kubevirtv1.VirtualMachin
 		}
 
 		if isDrained(node) {
+			continue
+		}
+
+		match, err := required.Match(node)
+		if err != nil {
+			return nil, fmt.Errorf("failed to match node %s against the scheduling rules of VMI %s/%s: %w", node.Name, vmi.Namespace, vmi.Name, err)
+		}
+		if !match {
 			continue
 		}
 
@@ -800,91 +809,127 @@ func isDrained(node *corev1.Node) bool {
 	return false
 }
 
-func (h *vmActionHandler) getNodeSelectorRequirementFromVMI(vmi *kubevirtv1.VirtualMachineInstance) (labels.Selector, error) {
+// getMigrationTargetNodeAffinity returns the node selector and required node affinity that the
+// migration target pod of the VMI gets. KubeVirt renders that pod from the VMI spec, so the user
+// defined rules come from the VMI (and include changes applied live with the LiveUpdate rollout
+// strategy, which the running pod doesn't have). On top of them, KubeVirt adds rules of its own:
+//   - the architecture node selector and the cluster-wide node selectors of the KubeVirt
+//     configuration, which the VMI may override;
+//   - node labels under kubevirt.io domains, such as the schedulable, CPU model and CPU feature
+//     labels, which are taken from the running pod;
+//   - required DoesNotExist expressions for forbidden CPU features and for obsolete host models,
+//     which are added to every node selector term.
+//
+// The hostname node selector that the running pod may have from a migration to a selected node,
+// and user rules that the running pod still has but the VMI no longer has, are skipped.
+func (h *vmActionHandler) getMigrationTargetNodeAffinity(vmi *kubevirtv1.VirtualMachineInstance) (nodeaffinity.RequiredNodeAffinity, error) {
 	if vmi == nil {
-		return labels.Everything(), nil
+		return nodeaffinity.GetRequiredNodeAffinity(&corev1.Pod{}), nil
 	}
 
 	vmiPod, err := h.getVMIPod(vmi)
 	if err != nil {
-		return labels.Nothing(), err
+		return nodeaffinity.RequiredNodeAffinity{}, err
 	}
 
-	nodeFilter := labels.NewSelector()
-
-	for key, value := range vmiPod.Spec.NodeSelector {
-		if key == corev1.LabelHostname {
-			continue
-		}
-		requirement, err := labels.NewRequirement(key, selection.Equals, []string{value})
-		if err != nil {
-			return nil, fmt.Errorf("failed to create requirement for %s=%s: %w", key, value, err)
-		}
-		nodeFilter = nodeFilter.Add(*requirement)
-	}
-
-	if isRequiredAffinityFilterPresent(vmiPod) {
-		required := vmiPod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-		var err error
-		nodeFilter, err = addNodeAffinityFilters(nodeFilter, required.NodeSelectorTerms)
-		if err != nil {
-			return nil, err
-		}
-
-	}
-
-	return nodeFilter, nil
-}
-
-func isRequiredAffinityFilterPresent(pod *corev1.Pod) bool {
-	return pod.Spec.Affinity != nil &&
-		pod.Spec.Affinity.NodeAffinity != nil &&
-		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil
-}
-
-func addNodeAffinityFilters(nodeFilter labels.Selector, terms []corev1.NodeSelectorTerm) (labels.Selector, error) {
-	for _, term := range terms {
-		for _, expr := range term.MatchExpressions {
-			if expr.Key == corev1.LabelHostname {
-				continue
-			}
-
-			requirement, err := convertNodeSelectorRequirementToSelector(expr)
-			if err != nil {
-				return nil, err
-			}
-			if requirement != nil {
-				nodeFilter = nodeFilter.Add(*requirement)
-			}
-		}
-	}
-	return nodeFilter, nil
-}
-
-func convertNodeSelectorRequirementToSelector(req corev1.NodeSelectorRequirement) (*labels.Requirement, error) {
-	var op selection.Operator
-	switch req.Operator {
-	case corev1.NodeSelectorOpIn:
-		op = selection.In
-	case corev1.NodeSelectorOpNotIn:
-		op = selection.NotIn
-	case corev1.NodeSelectorOpExists:
-		op = selection.Exists
-	case corev1.NodeSelectorOpDoesNotExist:
-		op = selection.DoesNotExist
-	case corev1.NodeSelectorOpGt, corev1.NodeSelectorOpLt:
-		logrus.Debugf("Skipping unsupported node selector operator %s for key %s", req.Operator, req.Key)
-		return nil, nil
-	default:
-		logrus.Warnf("Unknown node selector operator %s for key %s", req.Operator, req.Key)
-		return nil, nil
-	}
-
-	requirement, err := labels.NewRequirement(req.Key, op, req.Values)
+	clusterWideNodeSelectors, err := h.getClusterWideNodeSelectors()
 	if err != nil {
-		return nil, fmt.Errorf("failed to create requirement for %s %v %v: %w", req.Key, op, req.Values, err)
+		return nodeaffinity.RequiredNodeAffinity{}, err
 	}
-	return requirement, nil
+
+	nodeSelector := make(map[string]string)
+	// KubeVirt drops the architecture selector when cross-architecture virtualization is enabled,
+	// so keep it only when the running pod has it.
+	if arch := strings.ToLower(vmi.Spec.Architecture); arch != "" && vmiPod.Spec.NodeSelector[corev1.LabelArchStable] == arch {
+		nodeSelector[corev1.LabelArchStable] = arch
+	}
+	maps.Copy(nodeSelector, clusterWideNodeSelectors)
+	maps.Copy(nodeSelector, vmi.Spec.NodeSelector)
+	for key, value := range vmiPod.Spec.NodeSelector {
+		if isKubeVirtNodeLabel(key) {
+			nodeSelector[key] = value
+		}
+	}
+
+	targetPod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			NodeSelector: nodeSelector,
+			Affinity:     withKubeVirtNodeAffinity(vmi),
+		},
+	}
+	return nodeaffinity.GetRequiredNodeAffinity(targetPod), nil
+}
+
+// getClusterWideNodeSelectors returns the node selectors that KubeVirt adds to every
+// virt-launcher pod, from spec.configuration.developerConfiguration.nodeSelectors.
+func (h *vmActionHandler) getClusterWideNodeSelectors() (map[string]string, error) {
+	kubevirt, err := h.kubevirtCache.Get(util.HarvesterSystemNamespaceName, util.KubeVirtObjectName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get the KubeVirt configuration: %w", err)
+	}
+	if kubevirt.Spec.Configuration.DeveloperConfiguration == nil {
+		return nil, nil
+	}
+	return kubevirt.Spec.Configuration.DeveloperConfiguration.NodeSelectors, nil
+}
+
+// withKubeVirtNodeAffinity returns the affinity of the VMI with the required node affinity
+// expressions that KubeVirt adds to the virt-launcher pod: a node must not have an obsolete host
+// model when the VMI uses the host model, nor any CPU feature that the VMI forbids.
+func withKubeVirtNodeAffinity(vmi *kubevirtv1.VirtualMachineInstance) *corev1.Affinity {
+	var rejectLabels []string
+	cpu := vmi.Spec.Domain.CPU
+	if cpu == nil || cpu.Model == "" || cpu.Model == kubevirtv1.CPUModeHostModel {
+		rejectLabels = append(rejectLabels, kubevirtv1.NodeHostModelIsObsoleteLabel)
+	}
+	if cpu != nil {
+		for _, feature := range cpu.Features {
+			if feature.Policy == "forbid" {
+				rejectLabels = append(rejectLabels, kubevirtv1.CPUFeatureLabel+feature.Name)
+			}
+		}
+	}
+	if len(rejectLabels) == 0 {
+		return vmi.Spec.Affinity
+	}
+
+	var requirements []corev1.NodeSelectorRequirement
+	for _, label := range rejectLabels {
+		requirements = append(requirements, corev1.NodeSelectorRequirement{
+			Key:      label,
+			Operator: corev1.NodeSelectorOpDoesNotExist,
+		})
+	}
+
+	affinity := vmi.Spec.Affinity.DeepCopy()
+	if affinity == nil {
+		affinity = &corev1.Affinity{}
+	}
+	if affinity.NodeAffinity == nil {
+		affinity.NodeAffinity = &corev1.NodeAffinity{}
+	}
+	required := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	if required == nil || len(required.NodeSelectorTerms) == 0 {
+		affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = &corev1.NodeSelector{
+			NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: requirements}},
+		}
+		return affinity
+	}
+	// Node selector terms are ORed, so every term gets the requirements.
+	for i := range required.NodeSelectorTerms {
+		required.NodeSelectorTerms[i].MatchExpressions = append(required.NodeSelectorTerms[i].MatchExpressions, requirements...)
+	}
+	return affinity
+}
+
+// isKubeVirtNodeLabel tells whether a node label key is one that KubeVirt manages, such as
+// kubevirt.io/schedulable or cpu-model.node.kubevirt.io/<model>.
+func isKubeVirtNodeLabel(key string) bool {
+	prefix, _, found := strings.Cut(key, "/")
+	return found && (prefix == "kubevirt.io" || strings.HasSuffix(prefix, ".kubevirt.io"))
 }
 
 func (h *vmActionHandler) getVMIPod(vmi *kubevirtv1.VirtualMachineInstance) (*corev1.Pod, error) {
