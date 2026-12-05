@@ -2625,7 +2625,7 @@ func getNetworkInterfaceOptions() ([]widgets.Option, error) {
 		name := nic.Attrs().Name
 		option := widgets.Option{
 			Value: name,
-			Text:  fmt.Sprintf("%s(%s, %s)", name, nic.Attrs().HardwareAddr.String(), nic.Attrs().OperState.String()),
+			Text:  nicOptionText(name, nic.Attrs().HardwareAddr.String(), nic.Attrs().OperState.String(), getNICSpeed(name)),
 		}
 		options = append(options, option)
 	}
