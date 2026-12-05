@@ -47,7 +47,7 @@ After: the administrator opens **Hosts > _node_ > Physical NICs** and sees, for 
 
 Before: VMs on one node cannot reach a VLAN. The administrator suspects the switch port configuration but cannot see it from Harvester.
 
-After: the Physical NICs tab shows that the uplink of that node is on an access port with port VLAN 1, while the uplinks of the other nodes are on trunk ports with a different port VLAN.
+After: the Physical NICs tab shows that the uplink of that node reports port VLAN 1, while the uplinks of the other nodes report a different port VLAN. The administrator asks the network team to compare the configuration of that switch port with the others. The port VLAN is the untagged (native) VLAN of the port; LLDP and CDP do not report whether a port is an access or a trunk port, so Harvester shows only the VLAN and does not infer the port mode.
 
 #### Story 3: Let the network team see the Harvester hosts on the switch
 
@@ -73,9 +73,9 @@ Support engineers can read `LinkMonitor` `nic` from the support bundle to see wh
    | Port VLAN | LLDP 802.1 Port VLAN ID, or CDP Native VLAN |
    | Management address | LLDP Management Address, or CDP Address |
    | Port type | LLDP 802.3 MAC/PHY MAU type, for example `10GBASE-T` or `1000BASE-T full duplex` |
-   | Protocol | `LLDP`, `CDP`, or both. The LLDP and CDP entries of the same switch port are merged into one row |
+   | Protocol | `LLDP`, `CDP`, or both. An LLDP entry and a CDP entry are merged into one row when they have the same device name and port ID, their management addresses do not conflict, and the match is unambiguous. Entries of the same protocol are never merged, because the agent reports one entry per chassis ID and port ID |
 
-   A NIC without a neighbor shows "No LLDP or CDP neighbor discovered" (or "Link down").
+   A NIC without a neighbor shows "No LLDP or CDP neighbor discovered" (or "Link down"). When the mode of the `nic` `LinkMonitor` is `Disabled`, an information banner above the table states that neighbor discovery is disabled and how to enable it, so an empty table is not mistaken for a switch that sends no frames.
 3. When a NIC reports more than one neighbor, a warning explains that a switch without LLDP support is probably in the path and that some of the devices are not directly connected.
 4. An administrator can change the mode on the `nic` `LinkMonitor`:
 
@@ -180,10 +180,15 @@ network-controller-harvester:
   - `manager.go`: one listener per NIC, the neighbor table with TTL expiry, the 30-second LLDP transmit loop (TTL 120 seconds, as in IEEE 802.1AB), and a change callback that enqueues the owning `LinkMonitor`s.
 - `pkg/controller/agent/linkmonitor`: on every sync, the controller hands the matched `device` links to the manager according to `spec.neighborDiscovery.mode`, flushes neighbors of links that are down, and copies the neighbor table into `LinkStatus.Neighbors`. `compareLinkStatusList` now uses `reflect.DeepEqual`, because `LinkStatus` contains a slice.
 - The `nic` `LinkMonitor` (created by the manager for all `device` links) is the natural owner. Any other `LinkMonitor` that matches physical NICs also gets neighbors.
+- Overlapping `LinkMonitor`s: the manager keeps the set of NICs that each `LinkMonitor` requests and runs one listener per NIC for the union of these sets.
+  - A NIC is listened on while at least one matching `LinkMonitor` has mode `Receive` or `TransmitReceive`. A `Disabled` `LinkMonitor` requests nothing; it does not stop discovery that another `LinkMonitor` requests.
+  - LLDP is sent on a NIC while at least one matching `LinkMonitor` has mode `TransmitReceive`.
+  - The neighbors are copied only into the status of the `LinkMonitor`s that request discovery on that NIC. A `Disabled` `LinkMonitor` shows no neighbors.
+  - When a `LinkMonitor` is deleted, or changes its mode or link rule, its request is removed. The listener stops (and transmission stops) only when no remaining `LinkMonitor` requests that NIC.
 
 harvester-ui-extension:
 
-- `pkg/harvester/utils/link-neighbors.js`: collects the physical NICs of a node from all `LinkMonitor`s, merges the LLDP and CDP entries of the same switch port, and flags NICs with more than one neighbor.
+- `pkg/harvester/utils/link-neighbors.js`: collects the physical NICs of a node from all `LinkMonitor`s, merges the LLDP and CDP entries of the same switch port (never two entries of the same protocol), and flags NICs with more than one neighbor.
 - `pkg/harvester/detail/harvesterhci.io.host/HarvesterHostNics.vue`: the **Physical NICs** tab.
 
 Notes for administrators (for the documentation):
@@ -200,7 +205,7 @@ Unit tests (included):
 - A frame built by the transmit code decodes back into the same values.
 - Truncated and unrelated frames are rejected.
 - The manager learns neighbors, does not report a change for a refresh, expires neighbors after the TTL, and stops listening when the owner goes away.
-- UI: NIC collection per node, LLDP/CDP merge, rows for NICs without neighbors, the multi-neighbor warning, and port formatting.
+- UI: NIC collection per node, LLDP/CDP merge, no merge of neighbors that share a system name and port ID but have different chassis IDs, rows for NICs without neighbors, the multi-neighbor warning, and port formatting.
 
 Integration (lab, Harvester v1.10.0-rc4 single node, patched agent image):
 
@@ -209,13 +214,16 @@ Integration (lab, Harvester v1.10.0-rc4 single node, patched agent image):
 3. TransmitReceive mode: the CRS510 (`/ip/neighbor/print`) and `lldpd` on another host (`lldpcli show neighbors`) list `p5820`, port `eno1`, `Harvester v1.10.0-rc4 (kernel 6.12.0-160000.41-default)`, and `10.0.0.238`.
 4. Back to Receive mode: the node stops sending, and the CRS510 removed the entry 116 seconds later (TTL 120 seconds).
 
-To be added before release: a link-down test on a node with a spare NIC (the code flushes the neighbors of a link that is down; this was not lab-tested because the test node has a single NIC), a multi-node test on a cluster with a bond on managed switches, and a Robot test that checks `status.linkStatus[*][*].neighbors` on clusters that have an LLDP-capable switch (skipped otherwise).
+To be added before release: a manager unit test for overlapping owners (one `Receive` and one `TransmitReceive` owner on the same NIC give one listener that transmits; removing the `TransmitReceive` owner stops transmission but keeps the listener; removing the last owner stops the listener), an integration test with two `LinkMonitor`s that match the same NIC with different modes (`Disabled` and `TransmitReceive`), including deletion of each of them, a downgrade test that follows the procedure in [Upgrade strategy](#upgrade-strategy), a link-down test on a node with a spare NIC (the code flushes the neighbors of a link that is down; this was not lab-tested because the test node has a single NIC), a multi-node test on a cluster with a bond on managed switches, and a Robot test that checks `status.linkStatus[*][*].neighbors` on clusters that have an LLDP-capable switch (skipped otherwise).
 
 ### Upgrade strategy
 
 - The CRD change is additive. Existing `LinkMonitor`s without `spec.neighborDiscovery` get the default `Receive` mode, so upgraded clusters show neighbors without any action.
 - Receive mode sends nothing to the network, so enabling it by default has no effect on switches or other hosts.
-- Downgrade: an older agent ignores the new fields; the API server prunes `neighbors` the next time an older agent writes the status.
+- Downgrade: an older agent ignores `spec.neighborDiscovery` and does not discover neighbors, but it does not reliably remove the `neighbors` that the newer agent wrote:
+  - The API server prunes `neighbors` only if the installed CRD no longer has the field. A rollback of the agent can leave the newer CRD installed.
+  - The agent writes the status with a full update of the `LinkMonitor`, and the older agent's types do not have the `neighbors` field, so a write from the older agent removes `neighbors` from the entries of its node. However, the older agent writes only when the link state, as it decodes it, changes. Without a link change, the stale neighbors stay in the status and are never refreshed or expired.
+  - Required post-downgrade state: no `neighbors` in any `LinkMonitor` status. Procedure: before the downgrade, set `spec.neighborDiscovery.mode` to `Disabled` on every `LinkMonitor` (the newer agent then removes the neighbors from the status), wait until `status.linkStatus[*][*].neighbors` is empty, and then downgrade. If the downgrade has already happened, remove the `neighbors` entries by hand with `kubectl edit linkmonitor <name>` (the `LinkMonitor` CRD has no status subresource, so the status is edited with the object).
 
 ## Note
 
