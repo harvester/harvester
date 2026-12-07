@@ -117,6 +117,13 @@ resources:
         - /status/storedVersions
         kind: CustomResourceDefinition
         name: engines.longhorn.io
+      - apiVersion: kubevirt.io/v1
+        jsonPointers:
+        - /spec/configuration/developerConfiguration/featureGates
+        - /spec/configuration/developerConfiguration/disabledFeatureGates
+        - /spec/configuration/persistentReservationConfiguration/enabled
+        kind: KubeVirt
+        name: kubevirt
     repoName: harvester-charts
     targets:
     - clusterName: local
