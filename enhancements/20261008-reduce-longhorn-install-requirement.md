@@ -2,19 +2,13 @@
 
 ## Summary
 
-Harvester currently installs Longhorn on every cluster. The installer creates a `HARV_LH_DEFAULT` partition (or formats a `DataDisk`), and the Harvester chart deploys Longhorn and its StorageClasses. This prevents users that supply their own storage from installing Harvester without reserving capacity for Longhorn.
+Harvester currently creates a `HARV_LH_DEFAULT` partition on the installation disk, or formats a configured `DataDisk`, and registers it as Longhorn's default disk. This is unnecessary for users who provide storage through another CSI driver, but it consumes local-disk capacity even when that capacity will never be used for Longhorn volumes.
 
-This HEP adds an opt-in, **fresh-install-only** installer setting, `install.skipLonghornDefaultDisk`. It applies to every source of installer configuration: the TUI, `harvester.install.config_url`, and kernel parameters.
+This HEP adds the fresh-install-only setting `install.skipLonghornDefaultDisk`. It is supported by the installer TUI, `harvester.install.config_url`, and kernel parameters. When selected, the installer does not create or mount `HARV_LH_DEFAULT`; the remaining installation-disk space is assigned to `COS_PERSISTENT`.
 
-When enabled on a node:
-- The installer does not create the `HARV_LH_DEFAULT` partition, and gives the space to `COS_PERSISTENT`.
-- Longhorn does not create a default disk on that node.
+This is **not** a “Harvester without Longhorn” feature. Longhorn workloads and CRDs remain installed. The feature only skips Longhorn's automatically created default disk. It reduces default local-disk allocation, not Longhorn's pod, CPU, or memory footprint.
 
-Longhorn itself is **still installed** (workloads and CRDs are unchanged). When `skipLonghornDefaultDisk` is set, the installer does not create the Longhorn StorageClasses (`harvester-longhorn`, `longhorn-static`, `vmstate-persistence`), so any reference to them fails immediately with a Kubernetes-level `not found` error rather than a silent hang. The choice is **reversible**: an administrator can add a Longhorn disk later and the StorageClasses are re-created.
-
-The default installation is unchanged. Changing the partition layout of an existing node is out of scope.
-
-Harvester does not install or manage the replacement CSI driver and never creates a StorageClass for an administrator's provisioner. Administrators supply the names of existing StorageClasses instead.
+The default installation remains unchanged. Repartitioning an existing node, migrating existing Longhorn data, and disabling Longhorn are out of scope.
 
 ### Related issue
 
@@ -22,45 +16,38 @@ Harvester does not install or manage the replacement CSI driver and never create
 
 ## Motivation
 
-Users can already run workloads on external storage, but they must currently reserve a Longhorn disk even when they do not intend to use Longhorn. On a single 250 GiB root disk, the default Longhorn partition consumes about **77 GiB**; on larger disks it consumes all space beyond the fixed partition sizes, more details in [Root-disk layout](#root-disk-layout).
+On a 250 GiB single installation disk, the default layout assigns approximately 77 GiB to `HARV_LH_DEFAULT`. On larger disks, all capacity beyond the fixed system partitions is assigned to that partition. Users who provide storage through another CSI driver should be able to retain that capacity in `COS_PERSISTENT`.
 
-Removing Longhorn in fresh clusters makes better use of constrained hardware and lets administrators bring their own storage. However, this does not imply that every external CSI driver provides Longhorn features such as share-manager-backed RWX, storage networks, snapshots, or backup integration.
+Skipping the default disk does not mean that every external CSI driver can replace Longhorn features such as storage networks, share-manager-backed RWX, backup integration, snapshots, or guest-cluster CSI support.
 
 ## Goals
 
-- Preserve the current Longhorn installation and disk layout as the default.
-- Provide an explicit fresh-install choice that:
-  - creates no `HARV_LH_DEFAULT` partition and rejects `DataDisk`;
-  - leaves the Longhorn deployment and CRDs unchanged for now;
-  - records the choice in the cluster, so joining nodes use the same disk layout;
-  - lets an administrator supply the names of existing StorageClasses for each supported system consumer, through that consumer's own configuration path (add-on, Helm values, or CDI configuration), without manufacturing StorageClasses.
-- Keep the root-disk minimum at 250 GiB for the first release. The recovered Longhorn space belongs to `COS_PERSISTENT`; reducing the minimum disk size is a separate sizing proposal.
+- Preserve current installation and Longhorn default-disk behavior unless the user explicitly opts out.
+- Provide a fresh-install option that:
+  - creates no `HARV_LH_DEFAULT` partition and does not use `DataDisk`;
+  - leaves Longhorn workloads and CRDs installed;
+  - lets system consumers use an administrator-provided StorageClass without Harvester manufacturing a class for an arbitrary CSI provisioner.
+- Use the existing 180 GiB multiple-disk minimum when the default Longhorn disk is skipped, while retaining the 150 GiB `COS_PERSISTENT` floor. The default single-disk installation remains 250 GiB.
+- Fail early with an actionable error when an operation requires storage that is not configured.
 
 ## Non-goals
 
-- Installing, configuring, certifying, or health-checking a third-party CSI driver during Harvester installation.
-- Creating a StorageClass from a CSI provisioner name, or making an external StorageClass the Kubernetes default automatically.
-- Converting an existing Longhorn-backed cluster into a cluster without Longhorn, replacing existing PV provisioners, or migrating data.
-- Providing Longhorn storage-network, RWX-network, backup/restore, snapshots, or guest-cluster CSI compatibility through another storage backend.
-- Removing the Longhorn workloads or changing how the Longhorn CRDs are installed. This is deferred to a follow-up, together with the CRD-only install question under [Open questions](#open-questions).
+- Installing, configuring, certifying, or health-checking a third-party CSI driver during installation.
+- Creating a StorageClass from a CSI provisioner name or making an external class the Kubernetes default automatically.
+- Converting an existing Longhorn-backed cluster, changing an existing node's partition layout, migrating PVs, or moving existing data to another CSI driver.
+- Replacing Longhorn storage-network, RWX-network, backup/restore, snapshots, or guest-cluster CSI support with an external backend.
+- Removing Longhorn workloads or changing Longhorn CRD ownership.
+- Supporting Block-mode volumes for the upgrade repository in this release.
 
 ## Proposal
 
-### User Story
+### User story
 
-#### Install Harvester without the default Longhorn data disk
+A user installs a new Harvester cluster on nodes without capacity to reserve for Longhorn. They select **Skip Longhorn default disk**. Harvester creates no `HARV_LH_DEFAULT` partition and Longhorn receives no automatically created disk. The user installs their CSI driver and configures the required StorageClass before enabling a storage-dependent feature.
 
-A user installs a new Harvester cluster on nodes with no room for a Longhorn disk. They select **Skip Longhorn default disk** in the installer. Harvester installs with no `HARV_LH_DEFAULT` partition, and Longhorn has no disk to use. After installation, the user installs their own CSI driver and tells each Harvester component which existing StorageClass to use. The components below currently hard-code a Longhorn StorageClass:
+Adding a Longhorn disk later makes capacity available to Longhorn, but does not change the installation profile or repartition a node. StorageClasses that are intentionally omitted by the selected profile must be restored through a documented, explicit administration workflow. Adding a disk must not be described as implicitly recreating StorageClasses unless an implemented reconciler owns and tests that action.
 
-| Consumer | Hard-coded value | Where it is defined | Configuration |
-|---|---|---|---|
-| Rancher Monitoring | `harvester-longhorn` (Prometheus, Alertmanager, Grafana) | `addons/built-in/rancher-monitoring/addon-template.yaml` | Set StorageClass in the add-on before enabling it |
-| K3K | `harvester-longhorn` | `addons/standalone/rancher-k3k/addon.yaml` | Set StorageClass in the add-on before enabling it |
-| CDI | `harvester-longhorn` (scratch space) | `scratchSpaceStorageClass` in `deploy/charts/harvester/values.yaml` | Select from existing StorageClasses, written to `scratchSpaceStorageClass` |
-| KubeVirt VM state (vTPM / UEFI) | `vmstate-persistence` | `vmStateStorageClass` in `deploy/charts/harvester/values.yaml` | VM creation blocked if StorageClass does not exist; no admin configuration required (see [Webhook](#webhook)) |
-| Upgrade repository | `longhorn-static` (`Filesystem`, via the upgrade ISO image) | `pkg/controller/master/upgrade/upgrade_repo.go` | Administrator selects StorageClass at upgrade time (see [Upgrade](#upgrade)); stored as annotation `harvesterhci.io/upgrade-storage-class` on the Upgrade resource |
-
-### User Experience
+### User experience
 
 ```text
 Longhorn default disk
@@ -68,27 +55,24 @@ Longhorn default disk
   ( ) Skip Longhorn default disk
 
 If you skip the Longhorn default disk, no HARV_LH_DEFAULT partition is created on this node.
-Longhorn is still installed but cannot store volumes until you add a disk on the Hosts page.
-Until then, you must install your own CSI driver and configure:
+Longhorn remains installed, but no Longhorn default disk is created.
 
-  - Monitoring and K3K: set the StorageClass in the add-on before you enable it.
-  - CDI: set scratchSpaceStorageClass as described in the documentation.
-  - Upgrade: select the StorageClass before starting an upgrade.
-  - VMs with vTPM or UEFI are rejected until Longhorn has a disk or vmstate-persistence is replaced with a working StorageClass.
+Before enabling storage-dependent features, configure suitable storage:
+  - Monitoring and K3K require a cluster default StorageClass.
+  - CDI requires the configured scratch-space StorageClass.
+  - Upgrade requires a selected or default StorageClass that supports RWO Filesystem volumes
+    and remains available while nodes drain.
+  - Persistent vTPM and EFI require vmstate-persistence.
 
-Minimum root disk: 250 GiB.
+Minimum root disk: 180 GiB when the Longhorn default disk is skipped (250 GiB for the default installation).
 ```
 
-The installer does not ask for any CSI provisioner or StorageClass name.
+The installer does not ask for a CSI provisioner or StorageClass name. When `skipLonghornDefaultDisk` is selected:
 
-When `skipLonghornDefaultDisk` is selected:
-
-- `DataDisk` is hidden, and an automated-install `dataDisk` value is rejected.
+- `DataDisk` is hidden in the TUI. Automated configuration that supplies `dataDisk` is rejected or cleared with a warning according to the installer API contract; it must never format that disk.
 - The installer does not create or mount `HARV_LH_DEFAULT`.
-- The node does not get the `node.longhorn.io/create-default-disk=true` label, so Longhorn creates no default disk on it.
-- The confirmation page prints the resulting `skipLonghornDefaultDisk` value.
-
-A joining node does not see this choice. It follows the cluster (see [Node Join Consistency](#node-join-consistency)).
+- The node does not receive `node.longhorn.io/create-default-disk=true`.
+- The confirmation page displays the resulting `skipLonghornDefaultDisk` value.
 
 ### Root-disk layout
 
@@ -100,143 +84,117 @@ sda  250G                                 sda  250G
 ├─sda2 ext4  COS_OEM           50M        ├─sda2 ext4  COS_OEM           50M
 ├─sda3 ext4  COS_STATE         15G        ├─sda3 ext4  COS_STATE         15G
 ├─sda4 ext4  COS_RECOVERY       8G        ├─sda4 ext4  COS_RECOVERY       8G
-├─sda5 ext4  COS_PERSISTENT   150G        └─sda5 ext4  COS_PERSISTENT  ~226G
+├─sda5 ext4  COS_PERSISTENT   150G        └─sda5 ext4  COS_PERSISTENT  ~227G
 └─sda6 ext4  HARV_LH_DEFAULT  ~77G
 ```
 
-The layout is decided at install time; reclaiming the Longhorn partition later is destructive. The recovered ~77 GiB goes to `COS_PERSISTENT`. The 250 GiB minimum and the 150 GiB floor for `COS_PERSISTENT` are unchanged.
+The layout is selected at installation time. Reclaiming `HARV_LH_DEFAULT` later is destructive. On the same 250 GiB installation disk, skip mode returns the approximately 77 GiB that would have been `HARV_LH_DEFAULT` to `COS_PERSISTENT`.
 
-### Node Join Consistency
+Skip mode also uses the existing 180 GiB multiple-disk minimum because no Longhorn default disk is created. At that minimum, `COS_PERSISTENT` receives approximately 157 GiB: its 150 GiB floor plus the remaining system-disk capacity. The default installation continues to require 250 GiB.
 
-A joining node must use the same disk layout as the cluster. Before preparing disks, the installer requests the setting from the cluster with the server URL and join token:
+### StorageClass behavior
 
-```text
-GET https://<server>/v1/harvester/installProfile
+The profile must define exact ownership and lifecycle for every Harvester-managed StorageClass.
 
-200 OK
-{"skipLonghornDefaultDisk": true}
-```
+| StorageClass or consumer | Default-disk install | Skip-default-disk install | How it becomes usable |
+|---|---|---|---|
+| `harvester-longhorn` | Created as the Longhorn default StorageClass | Not created by the skip profile | Administrator configures Longhorn storage or an external default StorageClass; no implicit recreation promise |
+| `vmstate-persistence` | Created for persistent VM state | Not created by the skip profile | Administrator provides it after configuring a suitable CSI backend, or configures Longhorn through the documented workflow |
+| `longhorn-static` | Retained for compatibility | Retained for compatibility | It is not the upgrade repository's required class and does not substitute for a selected/default external class |
+| Rancher Monitoring and K3K | Use the Kubernetes default StorageClass | Use the Kubernetes default StorageClass | Set a working default StorageClass before enabling the add-on |
+| CDI scratch space | Uses the configured scratch-space StorageClass | Uses the configured scratch-space StorageClass | Configure the class before CDI image operations |
+| Upgrade repository | Uses the selected class, falling back to the cluster default | Uses the selected class, falling back to the cluster default | Select or configure a compatible class before upgrade |
 
-The installer overwrites `install.skipLonghornDefaultDisk` with the cluster's value. When it is `true`, the installer does not create the `HARV_LH_DEFAULT` partition in the [root-disk layout](#root-disk-layout), so the joining node matches the cluster.
+Any future change that makes a class appear after a disk is added must name the owning Helm release or controller, reconciliation trigger, permissions, and tests.
 
-Failure handling, so the node never guesses a disk layout:
+### Default-disk labeling
 
-- `404` means an older cluster that does not know the setting. Longhorn is installed there, so the installer uses `false`.
-- If the server cannot be verified or the token is rejected, the installer stops and does not retry.
-- Network errors and `5xx` responses are retried with backoff. If they persist, the installer stops before it touches any disk.
+Longhorn default-disk creation is label based. The chart enables `createDefaultDiskLabeledNodes`, and the installer applies `node.longhorn.io/create-default-disk=true` only to eligible normal nodes that use the default-disk profile.
 
-### Upgrade
+- Nodes using `skipLonghornDefaultDisk` do not receive the label.
+- Witness nodes never receive the label.
+- When an older cluster upgrades to the release that enables label-based default-disk creation, existing Longhorn disks remain unchanged. The upgrade must not label existing nodes in a way that creates an unexpected additional disk.
 
-Today the upgrade repository is a two-replica nginx Deployment that mounts the upgrade ISO from a `ReadWriteMany` `longhorn-static` volume. This HEP changes it to `ReadWriteOnce`, so most StorageClasses work.
+### Storage-dependent consumers
 
-#### Why RWO is safe
+#### VM persistent state
 
-`checkEligibleToDrain` in `pkg/controller/master/upgrade/secret_controller.go` enforces that only one node drains at a time. `upgrade_controller.go` sets both `ControlPlaneConcurrency` and `WorkerConcurrency` to `1`. Because of this invariant, the repo pod's PVC detach–reattach window overlaps only with the drain phase of the node being upgraded, not with the file-pull phase of any other node. By the time the upgrading node needs the repo again, the pod has already rescheduled and the volume has reattached on another node. No control of drain order is needed.
+Persistent vTPM and persistent EFI require `vmstate-persistence`. VM and VMI admission validates that the class exists before a new backend-state PVC is needed. Validation permits a restart that reuses an existing usable backend-state PVC.
 
-#### Changes
+The UI displays prerequisite guidance and disables persistent-state controls when `vmstate-persistence` is absent. The guidance links to supported storage requirements and explains that the class needs a CSI backend appropriate for the VM's access and live-migration requirements.
 
-- The Deployment is reduced to **one replica** with the `Recreate` strategy with ISO volume is `ReadWriteOnce`.
-- Both **Filesystem** and **Block** `volumeMode` are supported.
-- On Longhorn, the ISO **volume** keeps its default data replica count (2 or more) — independent of the Deployment replica count.
-- The administrator's StorageClass choice is stored as the annotation `harvesterhci.io/upgrade-storage-class` on the `Upgrade` resource. When the annotation is absent the cluster default StorageClass is used.
-- The upgrade UI provides a StorageClass selector in both the online and air-gapped upgrade dialogs (pre-selecting the cluster default). For air-gapped upgrades that upload a new ISO, the selected class is passed as `targetStorageClassName` on the new `VirtualMachineImage`.
+#### Add-ons
 
-Harvester does not create a replacement StorageClass. The upgrade validating webhook requires a resolvable StorageClass before the upgrade can start when Longhorn StorageClasses are absent.
+Rancher Monitoring and K3K use the cluster default StorageClass. The add-on validator rejects enabling either add-on when no default StorageClass exists. A non-empty `storageClassName` at an arbitrary location in `valuesContent` is not sufficient: it cannot prove that every PVC template resolves to an existing class.
 
-## Delivery phases
+If Harvester later supports documented per-add-on overrides, validation must resolve every enabled PVC's effective StorageClass and verify that each named class exists.
 
-### Phase 1 — Fresh install without Longhorn data disk (this release)
+#### CDI
 
-Everything in Phase 1 ships in the same release. A fresh install without Longhorn is not supported on its own: without the storage consumers and the upgrade changes, the cluster cannot run monitoring, persistent VM state, or upgrade. The webhook changes nothing on existing clusters and can be merged first.
-
-#### Webhook
-
-The `vmstate-persistence` check is shared via `pkg/util/vmstate/vmstate.go` and applied by two validators:
-
-- **VM validator** : on VM create/update, if persistent vTPM (`spec.template.spec.domain.devices.tpm`) or persistent EFI (`spec.template.spec.domain.firmware.bootloader.efi`) is enabled, verify that the `vmstate-persistence` StorageClass exists. Reject with the message *"storage class vmstate-persistence is missing; required for persistent vTPM or EFI. Add a Longhorn disk or create this storage class"* if absent.
-- **VMI validator** : same check on VMI (vmless) create.
-
-The VM form in the UI shows an inline **Banner** whenever `vmstate-persistence` is absent, explaining the prerequisite and the two remediation paths (add a Longhorn disk, or create the StorageClass with another CSI driver). While the Banner is visible both Persistent State checkboxes are **disabled**. When the StorageClass becomes available the Banner disappears and the checkboxes become selectable. The Banner is not shown in view-only mode.
-
-#### Addon webhook
-
-Storage-backed add-ons (`rancher-monitoring`, `rancher-k3k`) hard-code `harvester-longhorn` for all PVCs, which causes PVC provisioning to fail silently with `not found` when `harvester-longhorn` does not exist.
-
-The addon validator (`pkg/webhook/resources/addon/validator.go`) rejects enabling one of these add-ons unless **at least one** of the following is true:
-
-- A cluster default StorageClass exists (`storageclass.kubernetes.io/is-default-class` or `storageclass.beta.kubernetes.io/is-default-class` is `"true"` on any StorageClass).
-- The add-on's `valuesContent` already contains an explicit, non-empty `storageClassName` somewhere in the YAML tree.
-
-This guarantees that PVCs always land on a working StorageClass.
-
-#### Installer
-
-1. Add `install.skipLonghornDefaultDisk`. Valid only for a fresh install; `install.dataDisk` is rejected when it is `true`. Applies to the TUI, `config_url`, and kernel parameters.
-2. Add the TUI choice and confirmation text.
-3. Omit `HARV_LH_DEFAULT` during disk preparation and let `COS_PERSISTENT` take the remaining space. Keep the 250 GiB minimum.
-4. Write the choice to the cluster-level value used by the Node join API. Longhorn workloads and CRDs remain deployed.
-5. Pass `createDefaultDiskLabeledNodes: true` as a Longhorn Helm value and add the default-disk node label as described in [Preventing the Longhorn default disk](#preventing-the-longhorn-default-disk), including the upgrade handling for existing clusters.
-6. When `skipLonghornDefaultDisk` is `true`, pass a Helm value that skips creating `harvester-longhorn`, `longhorn-static`, and `vmstate-persistence` StorageClasses.
-
-#### Node join
-
-1. Add `GET /v1/harvester/installProfile`, authenticated with the join token. It returns the cluster-level value.
-2. The joining installer fetches the profile before partitioning and overwrites `install.skipLonghornDefaultDisk` with the cluster's value.
-
-#### Upgrade repository
-
-1. Switch the upgrade repository Deployment to one replica, `Recreate`, and a `ReadWriteOnce` volume supporting both `Filesystem` and `Block` `volumeMode` (see [Upgrade](#upgrade)).
-2. Store the administrator's StorageClass selection as annotation `harvesterhci.io/upgrade-storage-class` on the `Upgrade` resource; fall back to the cluster default when absent.
-3. Add a StorageClass selector to the upgrade UI (online and air-gapped dialogs); for air-gapped new-image uploads, pass the selection as `targetStorageClassName` on the `VirtualMachineImage`.
-4. When Longhorn StorageClasses are absent, the upgrade validating webhook requires a non-empty, existing StorageClass before the upgrade can start.
-
-### Phase 2 — Remove Longhorn (future, not committed)
-
-Not part of this release. Requires separate design review and Product Management decision.
-
-- **Remove the Longhorn workloads** (`longhorn.enabled: false`). Every Harvester controller, webhook, and API that references Longhorn CRDs must be able to run without Longhorn present. The main open question is CRD ownership: Longhorn CRDs are currently managed by the Longhorn subchart; if Longhorn is disabled, a single owner must take over each CRD before re-enabling Longhorn later, otherwise Helm rejects the install with an ownership conflict. Options are an upstream flag in the Longhorn chart, extending `createCRDs` in Harvester, or vendoring the CRD manifests into `harvester-crd` — each with trade-offs around drift and release coupling.
-- **Day-2 Longhorn installation flow** for clusters initially installed without it.
-
-If Phase 2 is never done, Phase 1 is still complete: Longhorn stays deployed and functional.
-
-## Test plan
-
-### StorageClass and webhook
-
-- [ ] Default cluster (Longhorn SCs present): all existing validators are no-ops.
-- [ ] `skipLonghornDefaultDisk` install: `harvester-longhorn`, `longhorn-static`, `vmstate-persistence` are not created; any PVC referencing them fails with `not found`.
-- [ ] VM with vTPM or UEFI: rejected (VM and VMI validators) when `vmstate-persistence` is absent; accepted once it exists (any provisioner).
-- [ ] VM/VMI validator is skipped when the KubeVirt backend-storage PVC (`vm-state-<vm-name>`) already exists (live-migration path).
-- [ ] VM form shows inline Banner and disables both Persistent State checkboxes when `vmstate-persistence` is absent; Banner disappears and checkboxes become selectable once the StorageClass exists; Banner not shown in view-only mode.
-- [ ] Enabling `rancher-monitoring` or `rancher-k3k` without a cluster default SC and without explicit `storageClassName` in `valuesContent` is rejected.
-- [ ] Enabling those add-ons with a cluster default SC present is accepted.
-- [ ] Enabling those add-ons with explicit `storageClassName` in `valuesContent` is accepted even without a cluster default SC.
-
-### Installer and node join
-
-- [ ] `skipLonghornDefaultDisk: true` + `dataDisk` set → rejected. Flag works from TUI and `config_url`.
-- [ ] Fresh install with flag: no `HARV_LH_DEFAULT`, `COS_PERSISTENT` takes the rest, control plane ready.
-- [ ] No disk label on skipped node; label present and Longhorn creates default disk on normal node. Witness nodes never get the label.
-- [ ] Upgrade from older release: `create-default-disk-labeled-nodes` becomes `true`, existing disks unchanged.
-- [ ] Join: cluster value propagated, disk layout matches; handles `404` (use `false`), rejected token (stop), retryable errors (backoff then stop before touching disk).
-
-### Storage consumers
-
-Run with an external StorageClass and **no cluster default**.
-
-- [ ] Monitoring, K3K, CDI each use only their configured StorageClass; no PVC lands on `harvester-longhorn` or `longhorn-static`.
+CDI image operations use the configured scratch-space StorageClass. The design must document the precedence between CDI configuration, VM image backend selection, and the default StorageClass. A missing or invalid effective class must fail the image operation with an actionable error rather than leaving a PVC pending.
 
 ### Upgrade repository
 
-- [ ] Upgrade without Longhorn succeeds with an external `ReadWriteOnce` `Filesystem` StorageClass (e.g., NFS, LVM), including node drain.
-- [ ] Upgrade succeeds with a `Block`-mode StorageClass (e.g., Ceph RBD), including node drain.
-- [ ] On Longhorn: repository volume keeps default replica count; node drain does not block.
-- [ ] Missing or preflight-failing StorageClass: rejected with recorded reason, upgrade does not start.
-- [ ] Air-gapped upload: selected StorageClass appears on the `VirtualMachineImage` as `targetStorageClassName`.
-- [ ] Annotation `harvesterhci.io/upgrade-storage-class` on the Upgrade resource; PVC uses that class.
-- [ ] `skipLonghornDefaultDisk` preserved after upgrade.
+The upgrade repository uses one nginx Deployment replica with `Recreate` strategy and a `ReadWriteOnce`, **Filesystem** PVC. Block volume mode is explicitly unsupported: a raw block device cannot be mounted as the directory from which nginx serves the ISO.
+
+The administrator may select a StorageClass for an Upgrade through `harvesterhci.io/upgrade-storage-class`. If the annotation is absent, the cluster default StorageClass is used. The upgrade UI presents this choice for online and air-gapped upgrades; an air-gapped ISO upload propagates the selected class as `targetStorageClassName` on the resulting `VirtualMachineImage`.
+
+The upgrade validating webhook verifies that the effective class exists and meets the repository requirements before upgrade starts. It must provision an RWO Filesystem volume that can remain available during the drain sequence. Node-local or topology-constrained classes must be rejected unless the upgrade controller has an explicit, tested placement and drain-exclusion design.
+
+#### Why RWO is safe
+
+`checkEligibleToDrain` in `/home/po/suse/harvester/harvester/pkg/controller/master/upgrade/secret_controller.go` permits only one node to drain at a time, and `/home/po/suse/harvester/harvester/pkg/controller/master/upgrade/upgrade_controller.go` sets both control-plane and worker concurrency to one. Therefore, after a repository pod is evicted from the draining node, its PVC can detach and the replacement pod can attach before another node enters the drain phase.
+
+This serialization does not make every RWO StorageClass suitable. The preflight above is required to ensure the replacement repository pod can actually schedule and attach on an eligible node.
+
+## Delivery phases
+
+### Phase 1 — Skip default Longhorn disk
+
+All Phase 1 changes ship together:
+
+1. Add `install.skipLonghornDefaultDisk` to the TUI, automated configuration, and kernel parameters. It is valid only for fresh installations.
+2. Omit `HARV_LH_DEFAULT`, preserve unused capacity in `COS_PERSISTENT`, and apply the existing 180 GiB multiple-disk minimum to skip-default-disk installations.
+3. Enable label-based Longhorn default-disk creation while preserving existing-node behavior on upgrade.
+4. Implement the StorageClass contract in [StorageClass behavior](#storageclass-behavior), including explicit ownership and no unimplemented reconciliation promises.
+5. Use the Kubernetes default StorageClass for Monitoring and K3K and validate it before the add-ons are enabled.
+6. Validate persistent VM-state storage, provide UI guidance, and document CDI storage configuration.
+7. Use the selected/default StorageClass for the upgrade repository, restricted to compatible RWO Filesystem volumes.
+8. Update installer, external-storage, upgrade, troubleshooting, and dashboard documentation. Support bundles remain supported; the Health Dashboard should report missing required StorageClasses when it can detect them.
+
+### Phase 2 — Remove Longhorn (future, not committed)
+
+Disabling Longhorn (`longhorn.enabled: false`) and providing a day-2 Longhorn installation flow require separate design review. That design must address every Longhorn API consumer and CRD ownership before Longhorn can be disabled or later re-enabled safely.
+
+## Test plan
+
+### Installer and disk layout
+
+- [ ] Default installation preserves the existing partition layout and default-disk behavior.
+- [ ] `skipLonghornDefaultDisk: true` accepts an 180 GiB installation disk, does not create `HARV_LH_DEFAULT`, and assigns the remaining capacity to `COS_PERSISTENT`.
+- [ ] TUI, `config_url`, and kernel parameters apply the flag consistently.
+- [ ] `dataDisk` supplied with skip mode cannot format the supplied disk.
+- [ ] Skipped nodes and witness nodes have no default-disk label; eligible normal default-profile nodes receive it.
+- [ ] Upgrade from a prior release preserves existing Longhorn disks and does not create unexpected disks.
+
+### Storage classes and consumers
+
+- [ ] The StorageClass inventory for each installation profile exactly matches [StorageClass behavior](#storageclass-behavior).
+- [ ] Adding a Longhorn disk follows the documented StorageClass lifecycle; no class is asserted to reappear without its owning reconciliation path.
+- [ ] Persistent vTPM/EFI VM and VMI creation is rejected when a new backend-state PVC needs a missing `vmstate-persistence` class, accepted when the class exists, and accepted on reuse of an existing usable PVC.
+- [ ] The UI exposes the VM-state prerequisite and disables unavailable controls.
+- [ ] Monitoring and K3K are rejected without a default StorageClass and succeed with a working default StorageClass.
+- [ ] CDI uses its configured effective scratch-space class and returns an actionable error for a missing or unusable class.
+
+### Upgrade repository
+
+- [ ] Upgrade succeeds through node drain with a selected external RWO **Filesystem** StorageClass that can attach on an eligible replacement node.
+- [ ] Upgrade succeeds with the cluster default when no annotation is provided.
+- [ ] The selected annotation and air-gapped `targetStorageClassName` are propagated to the image/PVC.
+- [ ] A missing class, a non-Filesystem class, and a node-local/topology-constrained class without supported placement are rejected before upgrade starts with a recorded reason.
+- [ ] Block-mode StorageClasses are rejected for the repository in this release.
+- [ ] The serial-drain repository-rescheduling path is exercised on Longhorn and an external compatible CSI driver.
 
 ### Regression
 
-With the flag absent, the existing install, join, and upgrade suites pass unchanged.
-
+- [ ] With the flag absent, existing install, VM image, add-on, and upgrade suites pass unchanged.
