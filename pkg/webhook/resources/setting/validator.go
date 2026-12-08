@@ -120,6 +120,7 @@ var validateSettingFuncs = map[string]validateSettingFunc{
 	settings.LHIMResourcesSettingName:                          validateLHIMResources,
 	settings.LonghornV2DataEngineMemorySizeSettingName:         validateLonghornV2DataEngineMemorySize,
 	settings.MaintenanceModeDrainTimeoutSettingName:            validateMaintenanceModeDrainTimeout,
+	settings.ClusterPodSecurityStandardSettingName:             validateClusterPodSecurityStandard,
 }
 
 type validateSettingUpdateFunc func(request *types.Request, oldSetting *v1beta1.Setting, newSetting *v1beta1.Setting) error
@@ -144,6 +145,7 @@ var validateSettingUpdateFuncs = map[string]validateSettingUpdateFunc{
 	settings.MaxHotplugRatioSettingName:                        validateUpdateMaxHotplugRatio,
 	settings.LonghornV2DataEngineMemorySizeSettingName:         validateUpdateLonghornV2DataEngineMemorySize,
 	settings.MaintenanceModeDrainTimeoutSettingName:            validateUpdateMaintenanceModeDrainTimeout,
+	settings.ClusterPodSecurityStandardSettingName:             validateUpdateClusterPodSecurityStandard,
 }
 
 type validateSettingDeleteFunc func(setting *v1beta1.Setting) error
@@ -2487,6 +2489,22 @@ func validateAutoRotateRKE2Certs(setting *v1beta1.Setting) error {
 
 func validateUpdateAutoRotateRKE2Certs(_ *types.Request, _ *v1beta1.Setting, newSetting *v1beta1.Setting) error {
 	return validateAutoRotateRKE2Certs(newSetting)
+}
+
+func validateClusterPodSecurityStandard(setting *v1beta1.Setting) error {
+	// an empty value falls back to the default, so it is always accepted
+	if setting.Value == "" {
+		return nil
+	}
+
+	if _, err := settings.GetPodSecuritySetting(setting); err != nil {
+		return werror.NewInvalidError(err.Error(), settings.KeywordValue)
+	}
+	return nil
+}
+
+func validateUpdateClusterPodSecurityStandard(_ *types.Request, _ *v1beta1.Setting, newSetting *v1beta1.Setting) error {
+	return validateClusterPodSecurityStandard(newSetting)
 }
 
 func validateKubeConfigTTLSettingHelper(value string) error {
