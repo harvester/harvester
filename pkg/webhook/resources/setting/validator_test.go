@@ -3428,9 +3428,12 @@ func Test_validateClusterPodSecurityStandard(t *testing.T) {
 				Value:      tt.value,
 			}
 
+			oldSetting := setting.DeepCopy()
+			oldSetting.Value = `{"enabled":false}`
+
 			for name, err := range map[string]error{
 				"create": v.Create(nil, setting),
-				"update": v.Update(nil, setting, setting),
+				"update": v.Update(nil, oldSetting, setting),
 			} {
 				if tt.errMsg == "" {
 					assert.NoError(t, err, name)
@@ -3440,4 +3443,30 @@ func Test_validateClusterPodSecurityStandard(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_validateUpdateClusterPodSecurityStandard_UnchangedValue(t *testing.T) {
+	const broken = `{"enabled":false,"whitelistedNamespacesList":[],"privilegedNamespacesList":[],"restrictedNamespacesList":[]}`
+
+	v := NewValidator(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	oldSetting := &v1beta1.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: settings.ClusterPodSecurityStandardSettingName},
+		Default:    settings.ClusterPodSecurityStandardSetting.Default,
+		Value:      broken,
+	}
+
+	t.Run("allow an update that leaves a broken value as is", func(t *testing.T) {
+		newSetting := oldSetting.DeepCopy()
+		newSetting.Annotations = map[string]string{"example": "status-only update"}
+
+		assert.NoError(t, v.Update(nil, oldSetting, newSetting))
+	})
+
+	t.Run("reject changing to another broken value", func(t *testing.T) {
+		newSetting := oldSetting.DeepCopy()
+		newSetting.Value = `{"enabled":true,"whitelistedNamespacesList":[]}`
+
+		assert.ErrorContains(t, v.Update(nil, oldSetting, newSetting), "cannot unmarshal array")
+	})
 }
