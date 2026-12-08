@@ -45,6 +45,10 @@ var (
 		// always run this when Harvester POD starts
 		settings.AdditionalGuestMemoryOverheadRatioName,
 		settings.TraefikDefaultTLSOptionsSettingName,
+		// Apply a default-only value, for example one supplied through
+		// HARVESTER_KUBEVIRT_FEATURE_GATES_DEFAULT_VALUE, on a fresh setting
+		// that has no value and no hash yet.
+		settings.KubeVirtFeatureGatesSettingName,
 	}
 	skipHashCheckSettings = []string{
 		settings.AutoRotateRKE2CertsSettingName,
@@ -52,6 +56,10 @@ var (
 		settings.KubeconfigDefaultTokenTTLMinutesSettingName,
 		settings.AdditionalGuestMemoryOverheadRatioName,
 		settings.ClusterPodSecurityStandardSettingName,
+		// Re-apply the gate filter after an upgrade, when the stored value and
+		// hash are unchanged but the KubeVirt version may have made a gate GA,
+		// discontinued it, or removed it. The syncer is idempotent.
+		settings.KubeVirtFeatureGatesSettingName,
 	}
 )
 
