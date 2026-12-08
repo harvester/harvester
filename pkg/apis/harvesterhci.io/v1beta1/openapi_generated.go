@@ -51,6 +51,8 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.LinkMonitorStatus":                     schema_pkg_apis_networkharvesterhciio_v1beta1_LinkMonitorStatus(ref),
 		"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.LinkStatus":                            schema_pkg_apis_networkharvesterhciio_v1beta1_LinkStatus(ref),
 		"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.LocalArea":                             schema_pkg_apis_networkharvesterhciio_v1beta1_LocalArea(ref),
+		"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.MultiFamilyIP":                         schema_pkg_apis_networkharvesterhciio_v1beta1_MultiFamilyIP(ref),
+		"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.NodeNetworkState":                      schema_pkg_apis_networkharvesterhciio_v1beta1_NodeNetworkState(ref),
 		"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.TargetLinkRule":                        schema_pkg_apis_networkharvesterhciio_v1beta1_TargetLinkRule(ref),
 		"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.Uplink":                                schema_pkg_apis_networkharvesterhciio_v1beta1_Uplink(ref),
 		"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.VlStatus":                              schema_pkg_apis_networkharvesterhciio_v1beta1_VlStatus(ref),
@@ -1218,28 +1220,24 @@ func schema_pkg_apis_networkharvesterhciio_v1beta1_HostNetworkConfigNodeStatus(r
 			SchemaProps: spec.SchemaProps{
 				Type: []string{"object"},
 				Properties: map[string]spec.Schema{
-					"clusterNetwork": {
-						SchemaProps: spec.SchemaProps{
-							Description: "cluster network",
-							Default:     "",
-							Type:        []string{"string"},
-							Format:      "",
-						},
-					},
-					"vlanID": {
-						SchemaProps: spec.SchemaProps{
-							Description: "vlan id",
-							Default:     0,
-							Type:        []string{"integer"},
-							Format:      "int32",
-						},
-					},
 					"mode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "mode static or dhcp",
-							Default:     "",
+							Description: "Mode static or dhcp. If empty (e.g., on upgrade paths), fallback to spec.mode.",
 							Type:        []string{"string"},
 							Format:      "",
+						},
+					},
+					"ipFamily": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Applied IP family. If empty (e.g., on upgrade paths), fallback to spec.ipFamily.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"network": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Observed and active network configuration (records static config or active DHCP lease)",
+							Ref:         ref("github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.NodeNetworkState"),
 						},
 					},
 					"conditions": {
@@ -1257,11 +1255,10 @@ func schema_pkg_apis_networkharvesterhciio_v1beta1_HostNetworkConfigNodeStatus(r
 						},
 					},
 				},
-				Required: []string{"clusterNetwork", "vlanID", "mode"},
 			},
 		},
 		Dependencies: []string{
-			"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.Condition"},
+			"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.Condition", "github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.NodeNetworkState"},
 	}
 }
 
@@ -1314,9 +1311,16 @@ func schema_pkg_apis_networkharvesterhciio_v1beta1_HostNetworkConfigSpec(ref com
 							Format:      "",
 						},
 					},
+					"ipFamily": {
+						SchemaProps: spec.SchemaProps{
+							Description: "IP Family configuration (defaults to ipv4 if omitted)",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
 					"ips": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Optional map, validated if mode=static",
+							Description: "Optional map, validated if mode=static (Legacy IPv4-only)",
 							Type:        []string{"object"},
 							AdditionalProperties: &spec.SchemaOrBool{
 								Allows: true,
@@ -1330,12 +1334,27 @@ func schema_pkg_apis_networkharvesterhciio_v1beta1_HostNetworkConfigSpec(ref com
 							},
 						},
 					},
+					"hostMultiFamilyIPs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Optional structured per-node configuration (Supports multi-family)",
+							Type:        []string{"object"},
+							AdditionalProperties: &spec.SchemaOrBool{
+								Allows: true,
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref("github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.MultiFamilyIP"),
+									},
+								},
+							},
+						},
+					},
 				},
 				Required: []string{"clusterNetwork", "vlanID", "mode"},
 			},
 		},
 		Dependencies: []string{
-			"k8s.io/apimachinery/pkg/apis/meta/v1.LabelSelector"},
+			"github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1.MultiFamilyIP", "k8s.io/apimachinery/pkg/apis/meta/v1.LabelSelector"},
 	}
 }
 
@@ -1668,6 +1687,73 @@ func schema_pkg_apis_networkharvesterhciio_v1beta1_LocalArea(ref common.Referenc
 					},
 				},
 				Required: []string{"vlanID"},
+			},
+		},
+	}
+}
+
+func schema_pkg_apis_networkharvesterhciio_v1beta1_MultiFamilyIP(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "MultiFamilyIP holds multi-family IP configurations per host.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"ipv4": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Optional unique IPv4 address and subnet mask for this node",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"ipv6": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Optional unique IPv6 address and subnet mask for this node",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func schema_pkg_apis_networkharvesterhciio_v1beta1_NodeNetworkState(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"ipv4": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Active IPv4 address (Reported by controller/agent)",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"ipv6": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Active IPv6 address (Reported by controller/agent)",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"gatewayIPv4": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Active IPv4 gateway (Configured from DHCPv4 Option 3)",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"dhcpServerIPv4": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DHCPv4 Server IP address",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
 			},
 		},
 	}
