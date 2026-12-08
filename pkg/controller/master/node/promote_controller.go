@@ -5,9 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"golang.org/x/text/cases"
-	"golang.org/x/text/language"
-
 	"github.com/rancher/wrangler/v3/pkg/condition"
 	ctlbatchv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/batch/v1"
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
@@ -61,7 +58,16 @@ var (
 	ConditionJobComplete = condition.Cond(batchv1.JobComplete)
 	ConditionJobFailed   = condition.Cond(batchv1.JobFailed)
 
-	promoteEventTitle = cases.Title(language.English)
+	// promoteEventReasons maps a promote status to its event reason.
+	// Controller workers read it concurrently, so it must never be
+	// written after init. Users filter events by these reasons, so
+	// keep them stable.
+	promoteEventReasons = map[string]string{
+		util.PromoteStatusRunning:  "NodePromoteRunning",
+		util.PromoteStatusComplete: "NodePromoteComplete",
+		util.PromoteStatusFailed:   "NodePromoteFailed",
+		util.PromoteStatusUnknown:  "NodePromoteUnknown",
+	}
 )
 
 // PromoteHandler
@@ -264,7 +270,7 @@ func (h *PromoteHandler) logPromoteEvent(node *corev1.Node, status string) {
 		Kind: "Node",
 	}
 	h.recorder.Event(nodeReference, eventType,
-		fmt.Sprintf("NodePromote%s", promoteEventTitle.String(status)),
+		promoteEventReasons[status],
 		fmt.Sprintf("Node %s promote status change: %s => %s", node.Name, preStatus, status))
 }
 

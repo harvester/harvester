@@ -1,13 +1,17 @@
 package node
 
 import (
+	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/harvester/harvester/pkg/util"
+	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 )
 
 type NodeBuilder struct {
@@ -837,4 +841,73 @@ func Test_reconcileInstallCordonedNode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_logPromoteEvent(t *testing.T) {
+	// Event reasons are user-facing: docs filter on them, e.g.
+	// --field-selector reason=NodePromoteRunning.
+	tests := []struct {
+		status string
+		want   string
+	}{
+		{util.PromoteStatusRunning, "Normal NodePromoteRunning Node node1 promote status change:  => running"},
+		{util.PromoteStatusComplete, "Normal NodePromoteComplete Node node1 promote status change:  => complete"},
+		{util.PromoteStatusFailed, "Warning NodePromoteFailed Node node1 promote status change:  => failed"},
+		{util.PromoteStatusUnknown, "Warning NodePromoteUnknown Node node1 promote status change:  => unknown"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.status, func(t *testing.T) {
+			recorder := record.NewFakeRecorder(1)
+			h := &PromoteHandler{recorder: recorder}
+			node := NewDefaultNodeBuilder().Name("node1").Worker()
+
+			h.logPromoteEvent(node, tt.status)
+
+			assert.Equal(t, tt.want, <-recorder.Events)
+		})
+	}
+}
+
+// Test_logPromoteEvent_concurrent guards against sharing non-thread-safe
+// state between controller workers. A shared cases.Caser here once
+// corrupted reasons and panicked with "slice bounds out of range",
+// crashing the harvester pod mid-promotion. Run with -race.
+func Test_logPromoteEvent_concurrent(t *testing.T) {
+	const workers, calls = 10, 200
+	statuses := []string{
+		util.PromoteStatusRunning,
+		util.PromoteStatusComplete,
+		util.PromoteStatusFailed,
+		util.PromoteStatusUnknown,
+	}
+	recorder := record.NewFakeRecorder(workers * calls)
+	h := &PromoteHandler{recorder: recorder}
+	node := NewDefaultNodeBuilder().Name("node1").Worker()
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < calls; j++ {
+				h.logPromoteEvent(node, statuses[(i+j)%len(statuses)])
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(recorder.Events)
+
+	valid := map[string]bool{}
+	for _, reason := range promoteEventReasons {
+		valid[reason] = true
+	}
+	count := 0
+	for event := range recorder.Events {
+		count++
+		var eventType, reason string
+		_, err := fmt.Sscanf(event, "%s %s", &eventType, &reason)
+		assert.NoError(t, err)
+		assert.True(t, valid[reason], "unexpected event reason %q", reason)
+	}
+	assert.Equal(t, workers*calls, count)
 }
