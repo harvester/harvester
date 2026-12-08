@@ -52,6 +52,14 @@ func newTestKubernetesNode() *corev1.Node {
 	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: testLonghornNodeName}}
 }
 
+func newTestDeletingKubernetesNode() *corev1.Node {
+	node := newTestKubernetesNode()
+	now := metav1.Now()
+	node.DeletionTimestamp = &now
+	node.Finalizers = []string{"wrangler.cattle.io/" + nodeRemoveControllerName}
+	return node
+}
+
 type enqueueRecorder struct {
 	calls []time.Duration
 }
@@ -145,6 +153,13 @@ func TestLonghornNodeCleanup(t *testing.T) {
 			wantAllowSchedule: true,
 		},
 		{
+			name:              "scheduling disabled by the controller stays disabled while the Kubernetes node is being deleted",
+			lhNode:            newTestMarkedLonghornNode(false, lhv1beta2.ConditionStatusTrue, ""),
+			kubernetesNode:    newTestDeletingKubernetesNode(),
+			wantAllowSchedule: false,
+			wantMarked:        true,
+		},
+		{
 			name:              "scheduling disabled by an administrator stays disabled when the host joins again",
 			lhNode:            newTestLonghornNode(false, lhv1beta2.ConditionStatusTrue, ""),
 			kubernetesNode:    newTestKubernetesNode(),
@@ -231,4 +246,92 @@ func TestLonghornNodeCleanupReturnsKubernetesNodeLookupErrors(t *testing.T) {
 	stored, err := getTestLonghornNode(t, clientset)
 	require.NoError(t, err)
 	assert.True(t, stored.Spec.AllowScheduling, "scheduling must stay enabled when the Kubernetes node cannot be checked")
+}
+
+func TestNodeRemoveDisablesLonghornNodeScheduling(t *testing.T) {
+	tests := []struct {
+		name              string
+		lhNode            *lhv1beta2.Node
+		kubernetesNode    *corev1.Node
+		updateErr         error
+		wantErr           bool
+		wantAllowSchedule bool
+		wantMarked        bool
+	}{
+		{
+			name:              "scheduling is disabled when the Kubernetes node is being deleted",
+			lhNode:            newTestLonghornNode(true, lhv1beta2.ConditionStatusTrue, ""),
+			kubernetesNode:    newTestDeletingKubernetesNode(),
+			wantAllowSchedule: false,
+			wantMarked:        true,
+		},
+		{
+			name:              "scheduling disabled by an administrator is not marked",
+			lhNode:            newTestLonghornNode(false, lhv1beta2.ConditionStatusTrue, ""),
+			kubernetesNode:    newTestDeletingKubernetesNode(),
+			wantAllowSchedule: false,
+		},
+		{
+			name:              "node that is not being deleted is not touched",
+			lhNode:            newTestLonghornNode(true, lhv1beta2.ConditionStatusTrue, ""),
+			kubernetesNode:    newTestKubernetesNode(),
+			wantAllowSchedule: true,
+		},
+		{
+			name:           "missing Longhorn node does not block the removal",
+			kubernetesNode: newTestDeletingKubernetesNode(),
+		},
+		{
+			name:              "conflict is retried",
+			lhNode:            newTestLonghornNode(true, lhv1beta2.ConditionStatusTrue, ""),
+			kubernetesNode:    newTestDeletingKubernetesNode(),
+			updateErr:         apierrors.NewConflict(lhv1beta2.Resource("nodes"), testLonghornNodeName, nil),
+			wantErr:           true,
+			wantAllowSchedule: true,
+		},
+		{
+			name:              "rejected update does not block the removal",
+			lhNode:            newTestLonghornNode(true, lhv1beta2.ConditionStatusTrue, ""),
+			kubernetesNode:    newTestDeletingKubernetesNode(),
+			updateErr:         apierrors.NewForbidden(lhv1beta2.Resource("nodes"), testLonghornNodeName, nil),
+			wantAllowSchedule: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []runtime.Object{tc.kubernetesNode}
+			if tc.lhNode != nil {
+				objs = append(objs, tc.lhNode)
+			}
+			clientset := fake.NewSimpleClientset(objs...)
+			if tc.updateErr != nil {
+				clientset.PrependReactor("update", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.GetResource().Group != lhv1beta2.SchemeGroupVersion.Group {
+						return false, nil, nil
+					}
+					return true, nil, tc.updateErr
+				})
+			}
+			handler := &nodeRemoveHandler{
+				lhNodes: fakeclients.LonghornNodeClient(clientset.LonghornV1beta2().Nodes),
+			}
+
+			_, err := handler.OnNodeRemoved(tc.kubernetesNode.Name, tc.kubernetesNode)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+
+			if tc.lhNode == nil {
+				return
+			}
+			lhNode, err := getTestLonghornNode(t, clientset)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantAllowSchedule, lhNode.Spec.AllowScheduling)
+			_, marked := lhNode.Annotations[longhornNodeSchedulingDisabledAnnotation]
+			assert.Equal(t, tc.wantMarked, marked)
+		})
+	}
 }

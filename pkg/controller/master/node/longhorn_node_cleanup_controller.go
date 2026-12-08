@@ -30,8 +30,10 @@ const (
 // Longhorn tries to delete its node when the Kubernetes node is deleted, but its validator only
 // allows it when node scheduling is disabled, which is not the default. Longhorn keeps such a node
 // on purpose, so that a node that left the cluster temporarily can come back with its disks.
-// In Harvester, deleting a Kubernetes node means that the host is removed (Hosts > Delete), so this
-// handler disables scheduling on the Longhorn node of a deleted host and makes sure it is deleted.
+// In Harvester, deleting a Kubernetes node means that the host is removed (Hosts > Delete), so
+// nodeRemoveHandler disables scheduling on the Longhorn node while the Kubernetes node is being
+// deleted, and Longhorn deletes the Longhorn node once the Kubernetes node is gone. This handler is
+// the fallback: it disables scheduling if that did not happen, and deletes the Longhorn node.
 // Otherwise a host that joins again with the same name gets the stale Longhorn node, whose
 // recorded disk UUIDs do not match its disks.
 // Longhorn's validator still rejects the deletion while replicas or engines are on the node.
@@ -46,7 +48,9 @@ type longhornNodeCleanupHandler struct {
 }
 
 // longhornNodeWriter is the part of the Longhorn Node client used by longhornNodeCleanupHandler
+// and nodeRemoveHandler
 type longhornNodeWriter interface {
+	Get(namespace, name string, options metav1.GetOptions) (*lhv1beta2.Node, error)
 	Update(*lhv1beta2.Node) (*lhv1beta2.Node, error)
 	Delete(namespace, name string, options *metav1.DeleteOptions) error
 }
@@ -84,7 +88,11 @@ func (h *longhornNodeCleanupHandler) OnLonghornNodeChanged(_ string, lhNode *lhv
 
 	// Longhorn sets the condition from its own cache: ask the API server, so that a host that is
 	// joining again with the same name is never removed.
-	if _, err := h.nodes.Get(lhNode.Name, metav1.GetOptions{}); err == nil {
+	if node, err := h.nodes.Get(lhNode.Name, metav1.GetOptions{}); err == nil {
+		if node.DeletionTimestamp != nil {
+			// The host is being removed: nodeRemoveHandler disabled scheduling on purpose.
+			return lhNode, nil
+		}
 		if disabledByUs {
 			return h.restoreScheduling(lhNode)
 		}
@@ -102,13 +110,7 @@ func (h *longhornNodeCleanupHandler) OnLonghornNodeChanged(_ string, lhNode *lhv
 	if lhNode.Spec.AllowScheduling {
 		// Longhorn's kubernetes-node controller deletes the node once scheduling is disabled.
 		logger.Info("Disabling scheduling on the Longhorn node of a removed host, so that Longhorn can delete it")
-		toUpdate := lhNode.DeepCopy()
-		toUpdate.Spec.AllowScheduling = false
-		if toUpdate.Annotations == nil {
-			toUpdate.Annotations = map[string]string{}
-		}
-		toUpdate.Annotations[longhornNodeSchedulingDisabledAnnotation] = "true"
-		return h.lhNodes.Update(toUpdate)
+		return h.lhNodes.Update(markSchedulingDisabled(lhNode))
 	}
 
 	// Longhorn tries to delete the node only on some events, and gives up when its validator
@@ -134,6 +136,51 @@ func (h *longhornNodeCleanupHandler) restoreScheduling(lhNode *lhv1beta2.Node) (
 	toUpdate.Spec.AllowScheduling = true
 	delete(toUpdate.Annotations, longhornNodeSchedulingDisabledAnnotation)
 	return h.lhNodes.Update(toUpdate)
+}
+
+// disableLonghornNodeSchedulingForRemoval disables scheduling on the Longhorn node of a host that is
+// being removed, while its Kubernetes node still exists. Longhorn's validator only allows deleting a
+// Longhorn node with scheduling disabled, so Longhorn's kubernetes-node controller can delete the
+// Longhorn node as soon as the Kubernetes node is gone, if no replicas or engines are left on it.
+// After the Kubernetes node is gone, Longhorn's validator allows no other spec change.
+// Longhorn has no condition or setting that marks a node as ready for deletion: the Ready condition
+// is computed by Longhorn's node controller.
+//
+// The removal of the host must not wait for Longhorn, so only conflicts are returned to be retried.
+// longhornNodeCleanupHandler disables scheduling after the Kubernetes node is gone if this fails.
+func disableLonghornNodeSchedulingForRemoval(lhNodes longhornNodeWriter, nodeName string) error {
+	logger := logrus.WithField("node", nodeName)
+	lhNode, err := lhNodes.Get(util.LonghornSystemNamespaceName, nodeName, metav1.GetOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			logger.WithError(err).Warn("Cannot get the Longhorn node of a host that is being removed")
+		}
+		return nil
+	}
+	if lhNode.DeletionTimestamp != nil || !lhNode.Spec.AllowScheduling {
+		return nil
+	}
+
+	logger.Info("Disabling scheduling on the Longhorn node of a host that is being removed, so that Longhorn can delete it")
+	if _, err := lhNodes.Update(markSchedulingDisabled(lhNode)); err != nil {
+		if apierrors.IsConflict(err) {
+			return err
+		}
+		logger.WithError(err).Warn("Cannot disable scheduling on the Longhorn node of a host that is being removed")
+	}
+	return nil
+}
+
+// markSchedulingDisabled returns a copy of the Longhorn node with scheduling disabled and the marker
+// that allows enabling scheduling again if the host joins again before the Longhorn node is deleted.
+func markSchedulingDisabled(lhNode *lhv1beta2.Node) *lhv1beta2.Node {
+	toUpdate := lhNode.DeepCopy()
+	toUpdate.Spec.AllowScheduling = false
+	if toUpdate.Annotations == nil {
+		toUpdate.Annotations = map[string]string{}
+	}
+	toUpdate.Annotations[longhornNodeSchedulingDisabledAnnotation] = "true"
+	return toUpdate
 }
 
 // isKubernetesNodeGone returns true if Longhorn reports that the Kubernetes node of this Longhorn node is missing
