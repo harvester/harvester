@@ -17,10 +17,12 @@ import (
 	networkv1 "github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester-network-controller/pkg/utils"
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
+	backupcommon "github.com/harvester/harvester/pkg/backup/common"
 	"github.com/harvester/harvester/pkg/controller/master/storagenetwork"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
 	"github.com/harvester/harvester/pkg/settings"
 	"github.com/harvester/harvester/pkg/util"
+	backuputil "github.com/harvester/harvester/pkg/util/backup"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
 	networkutil "github.com/harvester/harvester/pkg/util/network"
 	whTypes "github.com/harvester/harvester/pkg/webhook/types"
@@ -38,6 +40,55 @@ const (
 	testKubeOVNNamespace = "default"
 	testKubeOVNNadConfig = "{\"cniVersion\":\"0.3.1\",\"name\":\"vswitch1\",\"type\":\"kube-ovn\",\"server_socket\":\"/run/openvswitch/kube-ovn-daemon.sock\", \"provider\": \"vswitch1.default.ovn\"}"
 )
+
+func TestValidateBackupTargetFieldsKopiaGC(t *testing.T) {
+	validator := &settingValidator{}
+
+	err := validator.validateBackupTargetFields(&settings.BackupTarget{
+		Type:           settings.NFSBackupType,
+		Endpoint:       "nfs.example.com:/backups",
+		KopiaGCEnabled: true,
+	})
+	assert.EqualError(t, err, "Kopia GC is supported only for S3 backup targets")
+
+	err = validator.validateBackupTargetFields(&settings.BackupTarget{
+		Type:            settings.S3BackupType,
+		AccessKeyID:     "access-key",
+		SecretAccessKey: "secret-key",
+		BucketName:      "backups",
+		BucketRegion:    "test-region",
+		KopiaGCEnabled:  true,
+	})
+	assert.NoError(t, err)
+}
+
+func TestValidateRepositoryTransition(t *testing.T) {
+	targetA := &settings.BackupTarget{
+		Type:         settings.S3BackupType,
+		Endpoint:     "https://s3.example.com",
+		BucketName:   "repository-a",
+		BucketRegion: "region-a",
+	}
+	vmBackup := &v1beta1.VirtualMachineBackup{
+		ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default"},
+		Spec:       v1beta1.VirtualMachineBackupSpec{Type: v1beta1.Restic},
+		Status: v1beta1.VirtualMachineBackupStatus{
+			BackupTarget: backuputil.BackupTargetStatus(targetA),
+		},
+	}
+	clientset := fake.NewSimpleClientset(vmBackup)
+	validator := &settingValidator{
+		vmBackupCache: fakeclients.VMBackupCache(
+			clientset.HarvesterhciV1beta1().VirtualMachineBackups,
+		),
+		vmbr: backupcommon.NewVMBackupReader(),
+	}
+
+	assert.NoError(t, validator.validateRepositoryTransition(targetA))
+	targetB := *targetA
+	targetB.BucketName = "repository-b"
+	assert.Error(t, validator.validateRepositoryTransition(&targetB))
+}
 
 func Test_validateOvercommitConfig(t *testing.T) {
 	tests := []struct {
@@ -1706,7 +1757,7 @@ func Test_validateStorageNetworkConfig(t *testing.T) {
 		vmiCache := fakeclients.VirtualMachineInstanceCache(clientset.KubevirtV1().VirtualMachineInstances)
 		lhNodeCache := fakeclients.LonghornNodeCache(clientset.LonghornV1beta2().Nodes)
 
-		v := NewValidator(fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings), nodeCache, nil, nil, nil, vmCache, vmiCache, nil, nil, fakeclients.LonghornVolumeCache(clientset.LonghornV1beta2().Volumes), fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims), cnCache, vcCache, vsCache, lhNodeCache, nil, nadCache)
+		v := NewValidator(fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings), nodeCache, nil, nil, nil, vmCache, vmiCache, nil, nil, fakeclients.LonghornVolumeCache(clientset.LonghornV1beta2().Volumes), fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims), cnCache, vcCache, vsCache, lhNodeCache, nil, nadCache, nil, nil)
 
 		nadGvr := schema.GroupVersionResource{
 			Group:    "k8s.cni.cncf.io",
@@ -1925,7 +1976,7 @@ func Test_validateStorageNetworkVlanConfig(t *testing.T) {
 		vmCache := fakeclients.VirtualMachineCache(nchclientset.KubevirtV1().VirtualMachines)
 		vmiCache := fakeclients.VirtualMachineInstanceCache(nchclientset.KubevirtV1().VirtualMachineInstances)
 
-		v := NewValidator(fakeclients.HarvesterSettingCache(nchclientset.HarvesterhciV1beta1().Settings), nodeCache, nil, nil, nil, vmCache, vmiCache, nil, nil, fakeclients.LonghornVolumeCache(nchclientset.LonghornV1beta2().Volumes), fakeclients.PersistentVolumeClaimCache(nchclientset.CoreV1().PersistentVolumeClaims), cnCache, vcCache, vsCache, lhNodeCache, nil, nil)
+		v := NewValidator(fakeclients.HarvesterSettingCache(nchclientset.HarvesterhciV1beta1().Settings), nodeCache, nil, nil, nil, vmCache, vmiCache, nil, nil, fakeclients.LonghornVolumeCache(nchclientset.LonghornV1beta2().Volumes), fakeclients.PersistentVolumeClaimCache(nchclientset.CoreV1().PersistentVolumeClaims), cnCache, vcCache, vsCache, lhNodeCache, nil, nil, nil, nil)
 
 		if tt.currentCN != nil {
 			_, err := cnClient.Create(tt.currentCN)
@@ -2072,7 +2123,7 @@ func Test_validateMaxHotplugRatio(t *testing.T) {
 		},
 	}
 
-	v := NewValidator(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	v := NewValidator(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2087,7 +2138,7 @@ func Test_validateMaxHotplugRatio(t *testing.T) {
 
 func Test_validateStorageNetwork_Update_InProgress(t *testing.T) {
 	clientset := fake.NewSimpleClientset()
-	v := NewValidator(fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings), nil, nil, nil, nil, fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines), nil, nil, nil, fakeclients.LonghornVolumeCache(clientset.LonghornV1beta2().Volumes), fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims), nil, nil, nil, fakeclients.LonghornNodeCache(clientset.LonghornV1beta2().Nodes), nil, nil)
+	v := NewValidator(fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings), nil, nil, nil, nil, fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines), nil, nil, nil, fakeclients.LonghornVolumeCache(clientset.LonghornV1beta2().Volumes), fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims), nil, nil, nil, fakeclients.LonghornNodeCache(clientset.LonghornV1beta2().Nodes), nil, nil, nil, nil)
 
 	t.Run("reject update when 'In Progress'", func(t *testing.T) {
 		oldSetting := &v1beta1.Setting{
@@ -2289,7 +2340,7 @@ func Test_validateLHIMResources(t *testing.T) {
 		},
 	}
 
-	v := NewValidator(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	v := NewValidator(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3267,7 +3318,7 @@ func Test_validateUpdateVMMigrationNetwork_IPv6OOM(t *testing.T) {
 		fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings),
 		fakeclients.NodeCache(clientset.CoreV1().Nodes),
 		nil, nil, nil, nil, nil, nil, nil, nil, nil,
-		nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil,
 	)
 
 	oldSetting := &v1beta1.Setting{
@@ -3308,5 +3359,31 @@ func Test_validateUpdateVMMigrationNetwork_IPv6OOM(t *testing.T) {
 		// This confirms the OOM/DoS risk when the To4() guard is removed.
 		// The leaked goroutine exits with the test process.
 		t.Log("UNPROTECTED (guard absent): v.Update hung as expected - OOM/DoS risk confirmed")
+	}
+}
+
+func TestThirdPartyBackupConfigAdmission(t *testing.T) {
+	validator := &settingValidator{}
+	for _, value := range []string{
+		`not-json`, `{"restic":{"memoryRequest":"-1Gi"}}`,
+		`{"kopia":{"memoryLimit":"128Mi"}}`, `{"kopia":{"cacheSize":"4Mi"}}`,
+		`{"restic":{"maxConcurrentJobs":-1}}`,
+	} {
+		t.Run(value, func(t *testing.T) {
+			setting := &v1beta1.Setting{
+				ObjectMeta: metav1.ObjectMeta{Name: settings.ThirdPartyBackupConfigSettingName}, Value: value,
+			}
+			_, err := decodeBackupConfig(setting)
+			assert.Error(t, err)
+			assert.Error(t, validator.checkConfigUpdate(nil, setting, setting))
+		})
+	}
+	for _, value := range []string{"", "{}", settings.InitThirdPartyBackupConfig(), `{"restic":{"noCache":true}}`} {
+		setting := &v1beta1.Setting{
+			ObjectMeta: metav1.ObjectMeta{Name: settings.ThirdPartyBackupConfigSettingName}, Value: value,
+		}
+		_, err := decodeBackupConfig(setting)
+		assert.NoError(t, err)
+		assert.NoError(t, validator.checkConfigUpdate(nil, setting, setting))
 	}
 }

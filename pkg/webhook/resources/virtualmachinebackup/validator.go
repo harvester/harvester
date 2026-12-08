@@ -111,12 +111,13 @@ func (v *virtualMachineBackupValidator) Create(_ *types.Request, newObj runtime.
 		return err
 	}
 
-	if v.vmbr.GetType(newVMBackup) == v1beta1.Snapshot {
+	backupType := v.vmbr.GetType(newVMBackup)
+	if backupType == v1beta1.Snapshot {
 		return nil
 	}
 
 	// Additional check for backup type.
-	if err := v.checkBackupTarget(); err != nil {
+	if err := v.checkBackupTarget(backupType); err != nil {
 		return werror.NewInvalidError(err.Error(), fieldTypeName)
 	}
 
@@ -141,58 +142,48 @@ func (v *virtualMachineBackupValidator) validateStandardBackup(vmb *v1beta1.Virt
 			fmt.Sprintf("cannot back up VM %s/%s: disk %s is shareable and may be written by multiple VMs concurrently", vm.Namespace, vm.Name, diskName),
 			fieldSourceName)
 	}
-	// Check the total snapshot size.
-	if err := v.checkTotalSnapshotSize(vm); err != nil {
-		return err
-	}
-	// Validate backup volume snapshot class.
-	if err := v.checkBackupVolumeSnapshotClass(vm, vmb); err != nil {
+	if err := v.checkBackupVolumes(vm, v.vmbr.GetType(vmb)); err != nil {
 		return werror.NewInvalidError(err.Error(), fieldSourceName)
 	}
-	return nil
+	return v.checkTotalSnapshotSize(vm)
 }
 
 func (v *virtualMachineBackupValidator) validateVMBackupRecover(vmb *v1beta1.VirtualMachineBackup) error {
-	// Perform LH backup specific validation.
+	if v.vmbr.GetType(vmb).IsDataMover() {
+		return nil
+	}
+
+	// Preserve existing validation for Longhorn and snapshots with populated status.
 	return webhookutil.IsLHBackupRelated(vmb, v.vmbr)
 }
 
-// checkBackupVolumeSnapshotClass checks if the volumeSnapshotClassName is
-// configured for the provisioner used by the PVCs in the VirtualMachine.
-func (v *virtualMachineBackupValidator) checkBackupVolumeSnapshotClass(
+func (v *virtualMachineBackupValidator) checkBackupVolumes(
 	vm *kubevirtv1.VirtualMachine,
-	newVMBackup *v1beta1.VirtualMachineBackup,
+	backupType v1beta1.BackupType,
 ) error {
-	// Load the CSI driver configuration.
-	cdc, err := util.LoadCSIDriverConfig(v.setting)
+	drivers, err := util.LoadCSIDriverConfig(v.setting)
 	if err != nil {
 		return err
 	}
 
-	// Iterate through the VM volumes.
 	for _, volume := range vm.Spec.Template.Spec.Volumes {
-		// Skip non-PVC volumes.
 		if volume.PersistentVolumeClaim == nil {
 			continue
 		}
 
-		pvcNamespace := vm.Namespace
 		pvcName := volume.PersistentVolumeClaim.ClaimName
-
-		pvc, err := v.pvcCache.Get(pvcNamespace, pvcName)
+		pvc, err := v.pvcCache.Get(vm.Namespace, pvcName)
 		if err != nil {
-			return fmt.Errorf("failed to get PVC %s/%s: %w", pvcNamespace, pvcName, err)
+			return fmt.Errorf("failed to get PVC %s/%s: %w", vm.Namespace, pvcName, err)
 		}
 
-		// Longhorn v2 volumes do not support remote VM backups yet, but local
-		// CSI snapshots (type=snapshot) stay in the cluster and are supported.
-		if v.vmbr.GetType(newVMBackup).UsesRemoteBackupTarget() {
-			if err := v.checkLonghornV2Volume(vm, pvc); err != nil {
-				return err
-			}
+		if err := v.checkLonghornVolume(vm, pvc, backupType); err != nil {
+			return err
 		}
-
-		if err := webhookutil.ValidateProvisionerAndConfig(pvc, v.scCache, v.vmbr.GetType(newVMBackup), cdc); err != nil {
+		if err := checkBlockVolume(pvc, backupType); err != nil {
+			return err
+		}
+		if err := webhookutil.ValidateProvisionerAndConfig(pvc, v.scCache, backupType, drivers); err != nil {
 			return err
 		}
 	}
@@ -200,23 +191,55 @@ func (v *virtualMachineBackupValidator) checkBackupVolumeSnapshotClass(
 	return nil
 }
 
-func (v *virtualMachineBackupValidator) checkLonghornV2Volume(
+func checkBlockVolume(pvc *corev1.PersistentVolumeClaim, backupType v1beta1.BackupType) error {
+	if !backupType.IsDataMover() {
+		return nil
+	}
+
+	volumeMode := corev1.PersistentVolumeFilesystem
+	if pvc.Spec.VolumeMode != nil {
+		volumeMode = *pvc.Spec.VolumeMode
+	}
+	if volumeMode == corev1.PersistentVolumeBlock {
+		return nil
+	}
+
+	return fmt.Errorf("%s backup requires Block volume mode, but PVC %s/%s uses %s",
+		backupType, pvc.Namespace, pvc.Name, volumeMode)
+}
+
+func (v *virtualMachineBackupValidator) checkLonghornVolume(
 	vm *kubevirtv1.VirtualMachine,
 	pvc *corev1.PersistentVolumeClaim,
+	backupType v1beta1.BackupType,
 ) error {
+	if !backupType.UsesRemoteBackupTarget() {
+		return nil
+	}
+	if util.GetProvisionedPVCProvisioner(pvc, v.scCache) != util.CSIProvisionerLonghorn {
+		return nil
+	}
+
 	isV2, err := util.IsLonghornV2Volume(pvc, v.scCache, v.volumeCache)
 	if err != nil {
 		return err
 	}
-	if !isV2 {
-		return nil
+	// Keep Longhorn v2 limited to local snapshots until GA (#11270)
+	// because of the workqueue lockups tracked in #11030.
+	if isV2 {
+		return fmt.Errorf("VM %s/%s contains Longhorn v2 volume %s from PVC %s; "+
+			"only local snapshots are supported",
+			vm.Namespace, vm.Name, pvc.Spec.VolumeName, util.GetNamespacedName(pvc))
 	}
-
-	return fmt.Errorf("vm %s/%s contains Longhorn v2 volume %s from PVC %s, which does not support VM backup",
-		vm.Namespace, vm.Name, pvc.Spec.VolumeName, util.GetNamespacedName(pvc))
+	if backupType.IsDataMover() {
+		return fmt.Errorf(
+			"cannot create %s backup for VM %s/%s: Longhorn v1 PVC %s/%s is not supported",
+			backupType, vm.Namespace, vm.Name, pvc.Namespace, pvc.Name)
+	}
+	return nil
 }
 
-func (v *virtualMachineBackupValidator) checkBackupTarget() error {
+func (v *virtualMachineBackupValidator) checkBackupTarget(backupType v1beta1.BackupType) error {
 	backupTargetSetting, err := v.setting.Get(settings.BackupTargetSettingName)
 	if err != nil {
 		return fmt.Errorf("can't get backup target setting, err: %w", err)
@@ -228,6 +251,13 @@ func (v *virtualMachineBackupValidator) checkBackupTarget() error {
 
 	if backupTarget.IsDefaultBackupTarget() {
 		return fmt.Errorf("backup target is not set")
+	}
+	if !backupType.IsDataMover() {
+		return nil
+	}
+	if backupTarget.Type != settings.S3BackupType || !backupTarget.ThirdPartyBackupEnabled {
+		return fmt.Errorf(
+			"%s backup requires an S3 backup target with thirdPartyBackupEnabled=true", backupType)
 	}
 
 	return nil
