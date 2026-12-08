@@ -3387,3 +3387,57 @@ func TestThirdPartyBackupConfigAdmission(t *testing.T) {
 		assert.NoError(t, validator.checkConfigUpdate(nil, setting, setting))
 	}
 }
+
+func Test_validateClusterPodSecurityStandard(t *testing.T) {
+	tests := []struct {
+		name   string
+		value  string
+		errMsg string
+	}{
+		{
+			name:  "ok with empty value",
+			value: "",
+		},
+		{
+			name:  "ok with the default value",
+			value: settings.ClusterPodSecurityStandardSetting.Default,
+		},
+		{
+			name:  "ok with comma separated namespace lists",
+			value: `{"enabled":true,"whitelistedNamespacesList":"ns1,ns2","privilegedNamespacesList":"ns3","restrictedNamespacesList":""}`,
+		},
+		{
+			name:   "fail with namespace lists given as arrays",
+			value:  `{"enabled":false,"whitelistedNamespacesList":[],"privilegedNamespacesList":[],"restrictedNamespacesList":[]}`,
+			errMsg: "cannot unmarshal array",
+		},
+		{
+			name:   "fail with a value that is not JSON",
+			value:  "enabled",
+			errMsg: "invalid JSON",
+		},
+	}
+
+	v := NewValidator(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setting := &v1beta1.Setting{
+				ObjectMeta: metav1.ObjectMeta{Name: settings.ClusterPodSecurityStandardSettingName},
+				Default:    settings.ClusterPodSecurityStandardSetting.Default,
+				Value:      tt.value,
+			}
+
+			for name, err := range map[string]error{
+				"create": v.Create(nil, setting),
+				"update": v.Update(nil, setting, setting),
+			} {
+				if tt.errMsg == "" {
+					assert.NoError(t, err, name)
+				} else {
+					assert.ErrorContains(t, err, tt.errMsg, name)
+				}
+			}
+		})
+	}
+}
