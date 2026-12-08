@@ -237,3 +237,31 @@ func TestKubeVirtFeatureGatesSettingResyncsWithUnchangedHash(t *testing.T) {
 	kubeVirtValues, _ := updated.Spec.Values.Data[kubeVirtValuesKey].(map[string]interface{})
 	assert.Equal(t, []interface{}{"Snapshot"}, kubeVirtValues[kubeVirtAdditionalFeatureGatesKey])
 }
+
+func TestKubeVirtFeatureGatesSettingAppliesDefaultOnly(t *testing.T) {
+	// A fresh setting with an empty value, no hash, and a default from the environment.
+	setting := &harvesterv1.Setting{
+		ObjectMeta: metav1.ObjectMeta{Name: settings.KubeVirtFeatureGatesSettingName},
+		Default:    "VSOCK",
+	}
+
+	clientset := fake.NewSimpleClientset(setting, newHarvesterManagedChart(false, nil))
+	h := &Handler{
+		settings:          fakeclients.HarvesterSettingClient(clientset.HarvesterhciV1beta1().Settings),
+		managedCharts:     fakeclients.ManagedChartClient(clientset.ManagementV3().ManagedCharts),
+		managedChartCache: fakeclients.ManagedChartCache(clientset.ManagementV3().ManagedCharts),
+	}
+	savedSyncers := syncers
+	t.Cleanup(func() { syncers = savedSyncers })
+	syncers = map[string]syncerFunc{
+		settings.KubeVirtFeatureGatesSettingName: h.syncKubeVirtFeatureGates,
+	}
+
+	_, err := h.settingOnChanged(setting.Name, setting)
+	assert.NoError(t, err)
+
+	updated, err := clientset.ManagementV3().ManagedCharts(ManagedChartNamespace).Get(context.TODO(), HarvesterManagedChartName, metav1.GetOptions{})
+	assert.NoError(t, err)
+	kubeVirtValues, _ := updated.Spec.Values.Data[kubeVirtValuesKey].(map[string]interface{})
+	assert.Equal(t, []interface{}{"VSOCK"}, kubeVirtValues[kubeVirtAdditionalFeatureGatesKey])
+}
