@@ -13,7 +13,7 @@ This enhancement adds passive LLDP (IEEE 802.1AB) and CDP (Cisco Discovery Proto
 ## Motivation
 
 - Customers that migrate from vSphere expect to see CDP and LLDP information next to each uplink. It is the first tool they use to verify cabling, port VLANs, and bonds.
-- Most cabling and VLAN mistakes (a bond member on the wrong switch, an access port where a trunk was expected, a cable in the wrong port) are visible right away when the switch port and the port VLAN are shown next to the NIC.
+- Many cabling and VLAN mistakes (a bond member on the wrong switch, a cable in the wrong port, a port with an unexpected native VLAN) are visible right away when the switch name, the switch port, and the port VLAN are shown next to the NIC. LLDP and CDP do not report whether a port is an access or a trunk port, so a port in the wrong mode is visible only when its native VLAN also differs from the expected one.
 - Support engineers can read the neighbor information from a support bundle, because it is stored in a Kubernetes resource.
 
 ### Goals
