@@ -2503,7 +2503,13 @@ func validateClusterPodSecurityStandard(setting *v1beta1.Setting) error {
 	return nil
 }
 
-func validateUpdateClusterPodSecurityStandard(_ *types.Request, _ *v1beta1.Setting, newSetting *v1beta1.Setting) error {
+func validateUpdateClusterPodSecurityStandard(_ *types.Request, oldSetting *v1beta1.Setting, newSetting *v1beta1.Setting) error {
+	// a value saved before this check existed must not block updates that leave it as is,
+	// such as the controller recording its sync error
+	if oldSetting.Value == newSetting.Value {
+		return nil
+	}
+
 	return validateClusterPodSecurityStandard(newSetting)
 }
 
