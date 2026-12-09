@@ -38,6 +38,7 @@ import (
 	"github.com/harvester/harvester/pkg/indexeres"
 	"github.com/harvester/harvester/pkg/server/customizers"
 	"github.com/harvester/harvester/pkg/server/ui"
+	"github.com/harvester/harvester/pkg/util"
 )
 
 type HarvesterServer struct {
@@ -72,6 +73,7 @@ var (
 const (
 	RancherKubeConfigSecretName = "rancher-kubeconfig"
 	RancherKubeConfigSecretKey  = "kubernetes.kubeconfig"
+	caName                      = "harvester-ca"
 )
 
 func RancherRESTConfig(ctx context.Context, restConfig *rest.Config, options config.Options) (*rest.Config, error) {
@@ -164,7 +166,10 @@ func Wait(ctx context.Context, config *rest.Config) error {
 
 func (s *HarvesterServer) ListenAndServe(listenerCfg *dynamiclistener.Config, opts config.Options) error {
 	listenOpts := &server.ListenOpts{
-		Secrets: s.controllers.Core.Secret(),
+		Secrets:       s.controllers.Core.Secret(),
+		CertNamespace: opts.Namespace,
+		CertName:      util.InternalTLSSecretName,
+		CAName:        util.InternalTLSCAName,
 		TLSListenerConfig: dynamiclistener.Config{
 			CloseConnOnCertChange: true,
 			TLSConfig: &tls.Config{
@@ -180,7 +185,6 @@ func (s *HarvesterServer) ListenAndServe(listenerCfg *dynamiclistener.Config, op
 
 	s.steve.StartAggregation(s.Context)
 	s.startAggregation(opts)
-
 	if err := server.ListenAndServe(s.Context, opts.HTTPSListenPort, opts.HTTPListenPort, s.Handler, listenOpts); err != nil {
 		return err
 	}
@@ -229,16 +233,17 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 		return err
 	}
 
-	router, err := NewRouter(scaled, s.RESTConfig, options)
+	router, err := NewRouter(s.Context, scaled, s.RESTConfig, options)
 	if err != nil {
 		return err
 	}
 
 	s.steve, err = steveserver.New(s.Context, s.RESTConfig, &steveserver.Options{
-		Controllers:     s.controllers,
-		AuthMiddleware:  steveauth.ExistingContext,
-		Router:          router.Routes,
-		AccessSetLookup: s.ASL,
+		Controllers:                s.controllers,
+		AuthMiddleware:             steveauth.ExistingContext,
+		Router:                     router.Routes,
+		AccessSetLookup:            s.ASL,
+		AggregationSecretNamespace: "cattle-system",
 	})
 	if err != nil {
 		return err
@@ -248,6 +253,11 @@ func (s *HarvesterServer) generateSteveServer(options config.Options) error {
 	s.steve.APIServer.Parser = dynamicURLBuilderParse
 	apiroot.Register(s.steve.BaseSchemas, []string{"v1", "v1/harvester"}, "proxy:/apis")
 
+	// currently this is needed to ensure local access works
+	// in future we can change this to steveauth.Impersonation
+	// the steveauth.Middleware check is called after our call to VerifyToken
+	// VerifyToken will need to set Impersonation info in the request
+	// to ensure the validation chain works, or we can just remove the Middleware check
 	authMiddleware := steveauth.ToMiddleware(steveauth.AuthenticatorFunc(steveauth.AlwaysAdmin))
 	s.Handler = authMiddleware(s.steve)
 
@@ -287,14 +297,6 @@ func (s *HarvesterServer) start(options config.Options) error {
 	return nil
 }
 
-func (s *HarvesterServer) startAggregation(options config.Options) {
-	aggregation.Watch(s.Context,
-		s.Scaled().Management.CoreFactory.Core().V1().Secret(),
-		options.Namespace,
-		data.AggregationSecretName,
-		s.steve)
-}
-
 type StartHook func(context.Context, *steveserver.Server, *steveserver.Controllers, config.Options) error
 type PostStartHook func(int) error
 
@@ -309,4 +311,12 @@ func dynamicURLBuilderParse(apiOp *types.APIRequest, urlParser parse.URLParser) 
 		}
 	}
 	return parse.Parse(apiOp, urlParser)
+}
+
+func (s *HarvesterServer) startAggregation(options config.Options) {
+	aggregation.Watch(s.Context,
+		s.Scaled().Management.CoreFactory.Core().V1().Secret(),
+		options.Namespace,
+		data.AggregationSecretName,
+		s.steve)
 }
