@@ -2,6 +2,7 @@ package virtualmachine
 
 import (
 	"context"
+	"time"
 
 	"github.com/harvester/harvester/pkg/config"
 	"github.com/harvester/harvester/pkg/util/resourcequota"
@@ -23,6 +24,7 @@ const (
 	vmiControllerSetHaltIfOccurExceededQuotaControllerName       = "VMIController.StopVMIfExceededQuota"
 	vmControllerReconcileBSCloneControllerName                   = "VMController.ReconcileBackendStorageClone"
 	vmControllerCleanupPVCAndSnapshotFinalizerName               = "VMController.CleanupPVCAndSnapshot"
+	vmiControllerMigrateOnNodeSchedulingChangeControllerName     = "VMIController.MigrateOnNodeSchedulingChange"
 
 	// this finalizer is special one which was added by our controller, not wrangler.
 	// https://github.com/harvester/harvester/blob/78b0f20abb118b5d0fba564e18867b90a1d3c0ee/pkg/controller/master/virtualmachine/vm_controller.go#L97-L101
@@ -127,5 +129,17 @@ func Register(ctx context.Context, management *config.Management, _ config.Optio
 		vmCache:  vmCache,
 	}
 	virtualMachineInstanceClient.OnChange(ctx, vmControllerIgnoreNonMigratableVMI, vmiDeschedulerCtrl.IgnoreNonMigratableVM)
+
+	vmiNodeSchedulingCtrl := &VMINodeSchedulingController{
+		nodeCache:     nodeCache,
+		podCache:      podCache,
+		vmCache:       vmCache,
+		vmiController: virtualMachineInstanceClient,
+		vmimCache:     vmimCache,
+		vmimClient:    management.VirtFactory.Kubevirt().V1().VirtualMachineInstanceMigration(),
+		recorder:      management.NewRecorder(vmiControllerMigrateOnNodeSchedulingChangeControllerName, "", ""),
+		now:           time.Now,
+	}
+	virtualMachineInstanceClient.OnChange(ctx, vmiControllerMigrateOnNodeSchedulingChangeControllerName, vmiNodeSchedulingCtrl.MigrateOnNodeSchedulingChange)
 	return nil
 }
