@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
+# Defaults to the latest published master build; override IMAGE for a custom build.
 # Example:
 #
-#   IMAGE=10.115.54.34:5000/harvester:issue-10567-head \
+#   IMAGE=rancher/harvester:master-head \
 #   PVC_SIZE=1Gi \
 #   PAYLOAD_MIB=64 \
 #   KEEP=true \
@@ -24,7 +25,7 @@ NAMESPACE="${NAMESPACE:-longhorn-system}"
 # for this target, including when overriding the target below.
 SECRET_NAME="${SECRET_NAME:-harvester-backup-target-secret}"
 BACKUP_TARGET_SETTING="${BACKUP_TARGET_SETTING:-backup-target}"
-IMAGE="${IMAGE:-10.115.54.34:5000/harvester:issue-10567-head}"
+IMAGE="${IMAGE:-rancher/harvester:master-head}"
 KOPIA_BUCKET="${KOPIA_BUCKET:-}"
 KOPIA_ENDPOINT="${KOPIA_ENDPOINT:-}"
 KOPIA_REGION="${KOPIA_REGION:-}"
@@ -222,6 +223,7 @@ spec:
       containers:
       - name: cleanup
         image: ${IMAGE}
+        imagePullPolicy: Always
         command: ["/bin/sh", "-c"]
         resources:
           requests:
@@ -335,6 +337,7 @@ ${JOB_TTL_LINE}
       containers:
       - name: write
         image: ${IMAGE}
+        imagePullPolicy: Always
         command: ["/bin/sh", "-c"]
         args:
         - |
@@ -388,6 +391,7 @@ ${JOB_TTL_LINE}
       containers:
       - name: backup
         image: ${IMAGE}
+        imagePullPolicy: Always
         command: ["/bin/sh", "-c"]
         resources:
           requests:
@@ -473,6 +477,7 @@ ${JOB_TTL_LINE}
       containers:
       - name: restore
         image: ${IMAGE}
+        imagePullPolicy: Always
         command: ["/bin/sh", "-c"]
         resources:
           requests:
