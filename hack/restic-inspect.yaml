@@ -1,3 +1,6 @@
+# Defaults to the latest published master build. For a custom build, update
+# both the initContainer and main container images below.
+#
 # Useful commands after exec'ing into the pod. The `restic` wrapper automatically
 # loads RESTIC_REPOSITORY and applies the S3 region from `backup-target`.
 #
@@ -111,7 +114,8 @@ spec:
       restartPolicy: Never
       initContainers:
       - name: load-backup-target
-        image: 10.115.54.34:5000/harvester:issue-10567-head
+        image: rancher/harvester:master-head
+        imagePullPolicy: Always
         command:
         - /bin/sh
         - -ec
@@ -160,7 +164,8 @@ spec:
           mountPath: /restic-config
       containers:
       - name: restic
-        image: 10.115.54.34:5000/harvester:issue-10567-head
+        image: rancher/harvester:master-head
+        imagePullPolicy: Always
         command: ["sleep", "720000"]
         env:
         - name: PATH
