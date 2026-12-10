@@ -25,6 +25,7 @@ import (
 	backupcommon "github.com/harvester/harvester/pkg/backup/common"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
 	ctlkubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
+	vmutil "github.com/harvester/harvester/pkg/util/virtualmachine"
 )
 
 const (
@@ -1111,9 +1112,8 @@ func (vmro *vmrestoreOperator) buildAndApplySecret(
 }
 
 // BuildSecretRefName generates a new secret name for a restored VM
-// Format: <targetVMName>-<originalSecretName>
 func (vmro *vmrestoreOperator) BuildSecretRefName(targetVMName, originalSecretName string) string {
-	return wranglername.SafeConcatName(targetVMName, originalSecretName)
+	return vmutil.LimitName(targetVMName+"-"+originalSecretName, vmutil.MaxAccessCredentialSecretNameLength)
 }
 
 // BuildVMOwnerReferences returns owner references for a VM

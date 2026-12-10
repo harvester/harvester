@@ -24,6 +24,7 @@ import (
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
+	vmutil "github.com/harvester/harvester/pkg/util/virtualmachine"
 )
 
 type startCase struct {
@@ -64,6 +65,18 @@ func TestBuildSecretRefNameUsesSafeName(t *testing.T) {
 	second := vmro.BuildSecretRefName(longName, "source-b")
 	require.LessOrEqual(t, len(first), 63)
 	require.NotEqual(t, first, second)
+}
+
+func TestBuildSecretRefNameFitsAccessCredentialVolumeName(t *testing.T) {
+	vmro := NewVMRestoreOperatorBuilder().Build()
+	target := "ci-rke2-3master-3worker-worker-zone1-jl8t5-7d476-restore"
+	source := "ci-rke2-3master-3worker-worker-zone1-jl8t5-7d476-tdldj"
+
+	name := vmro.BuildSecretRefName(target, source)
+	require.LessOrEqual(t, len(name), vmutil.MaxAccessCredentialSecretNameLength)
+	_, errs := vmutil.ValidateAccessCredentialSecretName(name)
+	require.Empty(t, errs)
+	require.Equal(t, name, vmro.BuildSecretRefName(target, source))
 }
 
 func TestStartVM(t *testing.T) {
