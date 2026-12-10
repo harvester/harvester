@@ -688,8 +688,9 @@ func TestRemoveVolume(t *testing.T) {
 
 func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 	type args struct {
-		vmi  *kubevirtv1.VirtualMachineInstance
-		pods []*corev1.Pod
+		vmi      *kubevirtv1.VirtualMachineInstance
+		pods     []*corev1.Pod
+		kubeVirt *kubevirtv1.KubeVirt
 	}
 	tests := []struct {
 		name string
@@ -705,6 +706,11 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 						Name:      "test-network",
 						Namespace: "default",
 						UID:       "vmi-network-uid",
+					},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						NodeSelector: map[string]string{
+							"network": "a",
+						},
 					},
 					Status: kubevirtv1.VirtualMachineInstanceStatus{
 						NodeName: "node1",
@@ -743,6 +749,12 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 						Name:      "test-zone",
 						Namespace: "default",
 						UID:       "vmi-zone-uid",
+					},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						NodeSelector: map[string]string{
+							"network": "a",
+							"zone":    "zone2",
+						},
 					},
 					Status: kubevirtv1.VirtualMachineInstanceStatus{
 						NodeName: "node1",
@@ -784,6 +796,11 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 						Name:      "test-custom",
 						Namespace: "default",
 						UID:       "vmi-custom-uid",
+					},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						NodeSelector: map[string]string{
+							"user.custom/label": "a",
+						},
 					},
 					Status: kubevirtv1.VirtualMachineInstanceStatus{
 						NodeName: "node1",
@@ -931,6 +948,11 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 						Namespace: "default",
 						UID:       "vmi-hostname-skip-uid",
 					},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						NodeSelector: map[string]string{
+							"network": "a",
+						},
+					},
 					Status: kubevirtv1.VirtualMachineInstanceStatus{
 						NodeName: "node1",
 						ActivePods: map[types.UID]string{
@@ -971,6 +993,9 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 						Name:      "test-affinity-zone",
 						Namespace: "default",
 						UID:       "vmi-affinity-zone-uid",
+					},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone2"}}}}}}}},
 					},
 					Status: kubevirtv1.VirtualMachineInstanceStatus{
 						NodeName: "node1",
@@ -1028,6 +1053,9 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 						Namespace: "default",
 						UID:       "vmi-affinity-notin-uid",
 					},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpNotIn, Values: []string{"zone1"}}}}}}}},
+					},
 					Status: kubevirtv1.VirtualMachineInstanceStatus{
 						NodeName: "node1",
 						ActivePods: map[types.UID]string{
@@ -1083,6 +1111,12 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 						Name:      "test-combined",
 						Namespace: "default",
 						UID:       "vmi-combined-uid",
+					},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						NodeSelector: map[string]string{
+							"network": "a",
+						},
+						Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "user.custom/label", Operator: corev1.NodeSelectorOpExists}}}}}}},
 					},
 					Status: kubevirtv1.VirtualMachineInstanceStatus{
 						NodeName: "node1",
@@ -1171,6 +1205,207 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 				"node5",
 			},
 		},
+		{
+			name: "Node affinity changed live on the VMI wins over the running pod",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-live-pin", Namespace: "default", UID: "vmi-live-pin-uid"},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+							NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{
+								{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"node1"}},
+							}}},
+						}}},
+					},
+					Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-live-pin", Namespace: "default", UID: "pod-live-pin-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-live-pin-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{kubevirtv1.NodeSchedulable: "true"}},
+				}},
+			},
+			want: []string{},
+		},
+		{
+			name: "Node selector changed live on the VMI replaces the value on the running pod",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-live-zone", Namespace: "default", UID: "vmi-live-zone-uid"},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						NodeSelector: map[string]string{"zone": "zone3"},
+					},
+					Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-live-zone", Namespace: "default", UID: "pod-live-zone-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-live-zone-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{"zone": "zone2", kubevirtv1.NodeSchedulable: "true"}},
+				}},
+			},
+			want: []string{"node3"},
+		},
+		{
+			name: "Hostname node selector on the VMI leaves no migration target",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-vmi-hostname", Namespace: "default", UID: "vmi-vmi-hostname-uid"},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						NodeSelector: map[string]string{corev1.LabelHostname: "node1"},
+					},
+					Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-vmi-hostname", Namespace: "default", UID: "pod-vmi-hostname-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-vmi-hostname-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{corev1.LabelHostname: "node1", kubevirtv1.NodeSchedulable: "true"}},
+				}},
+			},
+			want: []string{},
+		},
+		{
+			name: "Node selector terms are ORed",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-or-terms", Namespace: "default", UID: "vmi-or-terms-uid"},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+							NodeSelectorTerms: []corev1.NodeSelectorTerm{
+								{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone2"}}}},
+								{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"zone3"}}}},
+							},
+						}}},
+					},
+					Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-or-terms", Namespace: "default", UID: "pod-or-terms-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-or-terms-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{kubevirtv1.NodeSchedulable: "true"}},
+				}},
+			},
+			want: []string{"node2", "node3"},
+		},
+		{
+			name: "Cluster-wide node selectors from the KubeVirt configuration are kept",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-cluster-wide", Namespace: "default", UID: "vmi-cluster-wide-uid"},
+					Status:     kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-cluster-wide", Namespace: "default", UID: "pod-cluster-wide-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-cluster-wide-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{"network": "a", kubevirtv1.NodeSchedulable: "true"}},
+				}},
+				kubeVirt: &kubevirtv1.KubeVirt{
+					ObjectMeta: metav1.ObjectMeta{Name: util.KubeVirtObjectName, Namespace: util.HarvesterSystemNamespaceName},
+					Spec: kubevirtv1.KubeVirtSpec{Configuration: kubevirtv1.KubeVirtConfiguration{
+						DeveloperConfiguration: &kubevirtv1.DeveloperConfiguration{NodeSelectors: map[string]string{"network": "a"}},
+					}},
+				},
+			},
+			want: []string{"node2"},
+		},
+		{
+			name: "Architecture node selector from the VMI architecture is kept",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-arch", Namespace: "default", UID: "vmi-arch-uid"},
+					Spec:       kubevirtv1.VirtualMachineInstanceSpec{Architecture: "amd64"},
+					Status:     kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-arch", Namespace: "default", UID: "pod-arch-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-arch-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{corev1.LabelArchStable: "amd64", kubevirtv1.NodeSchedulable: "true"}},
+				}},
+			},
+			want: []string{"node2", "node3"},
+		},
+		{
+			name: "Forbidden CPU features are rejected in every node selector term",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-forbid", Namespace: "default", UID: "vmi-forbid-uid"},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						Domain: kubevirtv1.DomainSpec{CPU: &kubevirtv1.CPU{
+							Model:    "EPYC-Rome",
+							Features: []kubevirtv1.CPUFeature{{Name: "ssbd", Policy: "forbid"}},
+						}},
+						Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+							NodeSelectorTerms: []corev1.NodeSelectorTerm{
+								{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: kubevirtv1.CPUFeatureLabel + "xsaves", Operator: corev1.NodeSelectorOpExists}}},
+								{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: kubevirtv1.CPUFeatureLabel + "spec-ctrl", Operator: corev1.NodeSelectorOpExists}}},
+							},
+						}}},
+					},
+					Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-forbid", Namespace: "default", UID: "pod-forbid-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-forbid-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{
+						kubevirtv1.CPUModelLabel + "EPYC-Rome": "true",
+						kubevirtv1.NodeSchedulable:             "true",
+					}},
+				}},
+			},
+			want: []string{"node4"},
+		},
+		{
+			name: "Obsolete host model nodes are rejected for host-model VMIs",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-obsolete", Namespace: "default", UID: "vmi-obsolete-uid"},
+					Spec:       kubevirtv1.VirtualMachineInstanceSpec{NodeSelector: map[string]string{"zone": "zone6"}},
+					Status:     kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-obsolete", Namespace: "default", UID: "pod-obsolete-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-obsolete-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{"zone": "zone1"}},
+				}},
+			},
+			want: []string{},
+		},
+		{
+			name: "Obsolete host model nodes are kept for VMIs with a named CPU model",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-named-model", Namespace: "default", UID: "vmi-named-model-uid"},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						Domain:       kubevirtv1.DomainSpec{CPU: &kubevirtv1.CPU{Model: "Skylake-Server"}},
+						NodeSelector: map[string]string{"zone": "zone6"},
+					},
+					Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-named-model", Namespace: "default", UID: "pod-named-model-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-named-model-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{"zone": "zone1"}},
+				}},
+			},
+			want: []string{"node6"},
+		},
 	}
 
 	fakeNodeList := []*corev1.Node{
@@ -1190,6 +1425,7 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "node2",
 				Labels: map[string]string{
+					corev1.LabelArchStable:     "amd64",
 					"network":                  "a",
 					"zone":                     "zone2",
 					kubevirtv1.NodeSchedulable: "true",
@@ -1201,6 +1437,7 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "node3",
 				Labels: map[string]string{
+					corev1.LabelArchStable:     "amd64",
 					"user.custom/label":        "a",
 					"network":                  "b",
 					"zone":                     "zone3",
@@ -1227,6 +1464,15 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 					kubevirtv1.CPUModelLabel + "EPYC-Rome":   "true",
 					kubevirtv1.CPUFeatureLabel + "spec-ctrl": "true",
 					kubevirtv1.CPUFeatureLabel + "ssbd":      "true",
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "node6",
+				Labels: map[string]string{
+					"zone":                                  "zone6",
+					kubevirtv1.NodeHostModelIsObsoleteLabel: "true",
 				},
 			},
 		},
@@ -1290,11 +1536,17 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 				assert.Nil(t, err, "Mock pod should add into fake controller tracker")
 			}
 
+			if tt.args.kubeVirt != nil {
+				err := clientset.Tracker().Add(tt.args.kubeVirt)
+				assert.Nil(t, err, "Mock KubeVirt should add into fake controller tracker")
+			}
+
 			var podCache = fakeclients.PodCache(clientset.CoreV1().Pods)
 
 			h := &vmActionHandler{
-				nodeCache: nodeCache,
-				podCache:  podCache,
+				nodeCache:     nodeCache,
+				podCache:      podCache,
+				kubevirtCache: fakeclients.KubeVirtCache(clientset.KubevirtV1().KubeVirts),
 			}
 			got, err := h.findMigratableNodesByVMI(tt.args.vmi)
 			if tt.err != nil && err != nil {
