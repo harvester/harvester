@@ -553,7 +553,7 @@ csi-snapshotter:
 
   image:
     repository: registry.k8s.io/sig-storage/snapshot-controller
-    tag: v8.6.0
+    tag: v8.7.1
 
 longhorn:
   ## Specify whether to install longhorn,
