@@ -12,6 +12,7 @@ import (
 	mgmtv3 "github.com/rancher/rancher/pkg/apis/management.cattle.io/v3"
 	provisioningv1 "github.com/rancher/rancher/pkg/apis/provisioning.cattle.io/v1"
 	upgradeapiv1 "github.com/rancher/system-upgrade-controller/pkg/apis/upgrade.cattle.io/v1"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -44,6 +45,15 @@ const (
 	testPlanHash        = "test-hash"
 )
 
+// setup RepoInterface with FakeRepo
+func TestMain(m *testing.M) {
+	// initialize repoInterface with fake implementation
+	repoInterface = &FakeRepo{}
+	// enable debug logging for package tests
+	logrus.SetLevel(logrus.DebugLevel)
+	_ = m.Run()
+}
+
 func newTestNodeJobBuilder() *jobBuilder {
 	return newJobBuilder(testJobName).
 		WithLabel(upgradePlanLabel, testPlanName).
@@ -69,11 +79,14 @@ func newTestUpgradeBuilder() *upgradeBuilder {
 		Version(testVersion)
 }
 
-func newTestExistingVirtualMachineImage(namespace, name string) *harvesterv1.VirtualMachineImage {
+func newTestExistingVirtualMachineImage(namespace, name, version string) *harvesterv1.VirtualMachineImage {
 	return &harvesterv1.VirtualMachineImage{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: namespace,
 			Name:      name,
+		},
+		Spec: harvesterv1.VirtualMachineImageSpec{
+			DisplayName: getISODisplayNameImageName(name, version),
 		},
 	}
 }
@@ -790,7 +803,7 @@ func TestUpgradeHandler_OnChanged(t *testing.T) {
 				key:     testUpgradeName,
 				upgrade: newTestUpgradeBuilder().WithLogEnabled(false).Build(),
 				version: newVersionBuilder(testVersion).Build(),
-				vmi:     newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage),
+				vmi:     newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage, testVersion),
 				cluster: newCluster(util.FleetLocalNamespaceName, util.LocalClusterName),
 			},
 			expected: output{
@@ -805,7 +818,7 @@ func TestUpgradeHandler_OnChanged(t *testing.T) {
 				key:     testUpgradeName,
 				upgrade: newTestUpgradeBuilder().WithLogEnabled(true).Build(),
 				version: newVersionBuilder(testVersion).Build(),
-				vmi:     newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage),
+				vmi:     newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage, testVersion),
 				cluster: newCluster(util.FleetLocalNamespaceName, util.LocalClusterName),
 			},
 			expected: output{
@@ -824,7 +837,7 @@ func TestUpgradeHandler_OnChanged(t *testing.T) {
 					InitStatus().
 					LogReadyCondition(v1.ConditionFalse, "Disabled", "Upgrade observability is administratively disabled").Build(),
 				version: newVersionBuilder(testVersion).Build(),
-				vmi:     newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage),
+				vmi:     newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeName, testVersion),
 				cluster: newCluster(util.FleetLocalNamespaceName, util.LocalClusterName),
 				nodes: []*v1.Node{
 					newNodeBuilder("node-1").Managed().ControlPlane().Build(),
@@ -847,7 +860,7 @@ func TestUpgradeHandler_OnChanged(t *testing.T) {
 					InitStatus().
 					LogReadyCondition(v1.ConditionFalse, "Disabled", "Upgrade observability is administratively disabled").Build(),
 				version: newVersionBuilder(testVersion).Build(),
-				vmi:     newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage),
+				vmi:     newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage, testVersion),
 				cluster: newCluster(util.FleetLocalNamespaceName, util.LocalClusterName),
 				nodes: []*v1.Node{
 					newNodeBuilder("node-1").Managed().ControlPlane().Build(),
@@ -880,7 +893,7 @@ func TestUpgradeHandler_OnChanged(t *testing.T) {
 					WithAnnotation(autoCleanupSystemGeneratedSnapshotAnnotation, strconv.FormatBool(true)).
 					WithAnnotation(replicaReplenishmentAnnotation, strconv.Itoa(600)).Build(),
 				version:      newVersionBuilder(testVersion).Build(),
-				vmi:          newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage),
+				vmi:          newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage, testVersion),
 				cluster:      newCluster(util.FleetLocalNamespaceName, util.LocalClusterName),
 				kubevirt:     newKubeVirt(util.HarvesterSystemNamespaceName, util.KubeVirtObjectName),
 				managedChart: newManagedChart(util.FleetLocalNamespaceName, util.HarvesterManagedChart),
@@ -925,7 +938,7 @@ func TestUpgradeHandler_OnChanged(t *testing.T) {
 					NodesUpgradedCondition(v1.ConditionTrue, "", "").
 					WithAnnotation(imageCleanupPlanCompletedAnnotation, strconv.FormatBool(true)).Build(),
 				version:      newVersionBuilder(testVersion).Build(),
-				vmi:          newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage),
+				vmi:          newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage, testVersion),
 				cluster:      newCluster(util.FleetLocalNamespaceName, util.LocalClusterName),
 				managedChart: newManagedChartWithKubevirtValuesOverride(util.FleetLocalNamespaceName, util.HarvesterManagedChart),
 				nodes: []*v1.Node{
@@ -969,112 +982,117 @@ func TestUpgradeHandler_OnChanged(t *testing.T) {
 		},
 	}
 	for _, tc := range testCases {
-		var defaultObjs = []runtime.Object{tc.given.upgrade, tc.given.version, tc.given.vmi, tc.given.cluster}
-		objs := make([]runtime.Object, 0, len(defaultObjs)+len(tc.given.lhsettings)+len(tc.given.nodes))
-		objs = append(objs, defaultObjs...)
-		if tc.given.kubevirt != nil {
-			objs = append(objs, tc.given.kubevirt)
-		}
-		if tc.given.managedChart != nil {
-			objs = append(objs, tc.given.managedChart)
-		}
-		for _, setting := range tc.given.lhsettings {
-			objs = append(objs, setting)
-		}
-		for _, node := range tc.given.nodes {
-			objs = append(objs, node)
-		}
-		var clientset = fake.NewSimpleClientset(objs...)
+		t.Run(tc.name, func(t *testing.T) {
+			var defaultObjs = []runtime.Object{tc.given.upgrade, tc.given.version, tc.given.vmi, tc.given.cluster}
+			objs := make([]runtime.Object, 0, len(defaultObjs)+len(tc.given.lhsettings)+len(tc.given.nodes))
+			objs = append(objs, defaultObjs...)
+			if tc.given.kubevirt != nil {
+				objs = append(objs, tc.given.kubevirt)
+			}
+			if tc.given.managedChart != nil {
+				objs = append(objs, tc.given.managedChart)
+			}
+			for _, setting := range tc.given.lhsettings {
+				objs = append(objs, setting)
+			}
+			for _, node := range tc.given.nodes {
+				objs = append(objs, node)
+			}
+			var clientset = fake.NewSimpleClientset(objs...)
 
-		var handler = &upgradeHandler{
-			namespace:          harvesterSystemNamespace,
-			nodeCache:          fakeclients.NodeCache(clientset.CoreV1().Nodes),
-			planClient:         fakeclients.PlanClient(clientset.UpgradeV1().Plans),
-			planCache:          fakeclients.PlanCache(clientset.UpgradeV1().Plans),
-			upgradeClient:      fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
-			upgradeCache:       fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
-			upgradeLogClient:   fakeclients.UpgradeLogClient(clientset.HarvesterhciV1beta1().UpgradeLogs),
-			versionClient:      fakeclients.VersionClient(clientset.HarvesterhciV1beta1().Versions),
-			versionCache:       fakeclients.VersionCache(clientset.HarvesterhciV1beta1().Versions),
-			vmClient:           fakeclients.VirtualMachineClient(clientset.KubevirtV1().VirtualMachines),
-			vmImageClient:      fakeclients.VirtualMachineImageClient(clientset.HarvesterhciV1beta1().VirtualMachineImages),
-			vmImageCache:       fakeclients.VirtualMachineImageCache(clientset.HarvesterhciV1beta1().VirtualMachineImages),
-			vmCache:            fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
-			jobClient:          fakeclients.JobClient(clientset.BatchV1().Jobs),
-			jobCache:           fakeclients.JobCache(clientset.BatchV1().Jobs),
-			kubevirtClient:     fakeclients.KubeVirtClient(clientset.KubevirtV1().KubeVirts),
-			kubevirtCache:      fakeclients.KubeVirtCache(clientset.KubevirtV1().KubeVirts),
-			serviceClient:      fakeclients.ServiceClient(clientset.CoreV1().Services),
-			lhSettingCache:     fakeclients.LonghornSettingCache(clientset.LonghornV1beta2().Settings),
-			lhSettingClient:    fakeclients.LonghornSettingClient(clientset.LonghornV1beta2().Settings),
-			managedChartCache:  fakeclients.ManagedChartCache(clientset.ManagementV3().ManagedCharts),
-			managedChartClient: fakeclients.ManagedChartClient(clientset.ManagementV3().ManagedCharts),
-			clusterClient:      fakeclients.ClusterClient(clientset.ProvisioningV1().Clusters),
-			clusterCache:       fakeclients.ClusterCache(clientset.ProvisioningV1().Clusters),
-			deploymentClient:   fakeclients.DeploymentClient(clientset.AppsV1().Deployments),
-			deploymentCache:    fakeclients.DeploymentCache(clientset.AppsV1().Deployments),
-			scClient:           fakeclients.StorageClassClient(clientset.StorageV1().StorageClasses),
-			scCache:            fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
-		}
-		var actual output
-		actual.upgrade, actual.err = handler.OnChanged(tc.given.key, tc.given.upgrade)
-		if tc.expected.vmi != nil {
-			exist, err := fakeImageExist(handler.vmImageCache, tc.expected.vmi.Spec.DisplayName)
-			assert.Nil(t, err)
-			assert.True(t, exist, "case %q: fail to find image: %s", tc.name, tc.expected.vmi.Spec.DisplayName)
-		}
-
-		if tc.expected.plan != nil {
-			var err error
-			actual.plan, err = handler.planClient.Get(upgradeNamespace, tc.expected.plan.Name, metav1.GetOptions{})
-			assert.Nil(t, err)
-			//skip hash comparison
-			actual.plan.Status.LatestHash = ""
-			tc.expected.plan.Status.LatestHash = ""
-		}
-
-		if tc.expected.upgrade != nil {
-			emptyConditionsTime(tc.expected.upgrade.Status.Conditions)
-			emptyConditionsTime(actual.upgrade.Status.Conditions)
-
-			// A Generated image ID is unpredictable. Verify
-			// the image is there and compare the display name.
-			imageID := actual.upgrade.Status.ImageID
-			if imageID != "" && tc.expected.vmi != nil {
-				tokens := strings.Split(imageID, "/")
-				assert.True(t, len(tokens) == 2)
-				vmi, err := handler.vmImageCache.Get(tokens[0], tokens[1])
+			var handler = &upgradeHandler{
+				namespace:          harvesterSystemNamespace,
+				nodeCache:          fakeclients.NodeCache(clientset.CoreV1().Nodes),
+				planClient:         fakeclients.PlanClient(clientset.UpgradeV1().Plans),
+				planCache:          fakeclients.PlanCache(clientset.UpgradeV1().Plans),
+				upgradeClient:      fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
+				upgradeCache:       fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
+				upgradeLogClient:   fakeclients.UpgradeLogClient(clientset.HarvesterhciV1beta1().UpgradeLogs),
+				versionClient:      fakeclients.VersionClient(clientset.HarvesterhciV1beta1().Versions),
+				versionCache:       fakeclients.VersionCache(clientset.HarvesterhciV1beta1().Versions),
+				vmClient:           fakeclients.VirtualMachineClient(clientset.KubevirtV1().VirtualMachines),
+				vmImageClient:      fakeclients.VirtualMachineImageClient(clientset.HarvesterhciV1beta1().VirtualMachineImages),
+				vmImageCache:       fakeclients.VirtualMachineImageCache(clientset.HarvesterhciV1beta1().VirtualMachineImages),
+				vmCache:            fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
+				jobClient:          fakeclients.JobClient(clientset.BatchV1().Jobs),
+				jobCache:           fakeclients.JobCache(clientset.BatchV1().Jobs),
+				kubevirtClient:     fakeclients.KubeVirtClient(clientset.KubevirtV1().KubeVirts),
+				kubevirtCache:      fakeclients.KubeVirtCache(clientset.KubevirtV1().KubeVirts),
+				serviceClient:      fakeclients.ServiceClient(clientset.CoreV1().Services),
+				lhSettingCache:     fakeclients.LonghornSettingCache(clientset.LonghornV1beta2().Settings),
+				lhSettingClient:    fakeclients.LonghornSettingClient(clientset.LonghornV1beta2().Settings),
+				managedChartCache:  fakeclients.ManagedChartCache(clientset.ManagementV3().ManagedCharts),
+				managedChartClient: fakeclients.ManagedChartClient(clientset.ManagementV3().ManagedCharts),
+				clusterClient:      fakeclients.ClusterClient(clientset.ProvisioningV1().Clusters),
+				clusterCache:       fakeclients.ClusterCache(clientset.ProvisioningV1().Clusters),
+				deploymentClient:   fakeclients.DeploymentClient(clientset.AppsV1().Deployments),
+				deploymentCache:    fakeclients.DeploymentCache(clientset.AppsV1().Deployments),
+				scClient:           fakeclients.StorageClassClient(clientset.StorageV1().StorageClasses),
+				scCache:            fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
+			}
+			var actual output
+			actual.upgrade, actual.err = handler.OnChanged(tc.given.key, tc.given.upgrade)
+			assert.NoError(t, actual.err, "expected no error during reconcile")
+			if tc.expected.vmi != nil {
+				exist, err := fakeImageExist(handler.vmImageCache, tc.expected.vmi.Spec.DisplayName)
 				assert.Nil(t, err)
-				assert.Equal(t, vmi.Spec.DisplayName, tc.expected.vmi.Spec.DisplayName)
-
-				actual.upgrade.Status.ImageID = ""
+				assert.True(t, exist, "case %q: fail to find image: %s", tc.name, tc.expected.vmi.Spec.DisplayName)
 			}
 
-			assert.Equal(t, tc.expected.upgrade, actual.upgrade, "case %q", tc.name)
-		}
-
-		if tc.expected.upgradeLog != nil {
-			var err error
-			actual.upgradeLog, err = handler.upgradeLogClient.Get(upgradeNamespace, tc.expected.upgradeLog.Name, metav1.GetOptions{})
-			assert.Nil(t, err)
-
-			assert.Equal(t, tc.expected.upgradeLog, actual.upgradeLog, "case %q", tc.name)
-		}
-
-		if tc.expected.kubevirt != nil {
-			var err error
-			actual.kubevirt, err = handler.kubevirtClient.Get(tc.expected.kubevirt.Namespace, tc.expected.kubevirt.Name, metav1.GetOptions{})
-			assert.Nil(t, err)
-			assert.Equal(t, tc.expected.kubevirt.Spec, actual.kubevirt.Spec, "case %q: kubevirt spec mismatch", tc.name)
-		}
-
-		if tc.expected.managedChart != nil {
-			var err error
-			actual.managedChart, err = handler.managedChartClient.Get(tc.expected.managedChart.Namespace, tc.expected.managedChart.Name, metav1.GetOptions{})
-			if assert.Nil(t, err, "case %q: managedChart get error", tc.name) {
-				assert.Equal(t, tc.expected.managedChart.Spec.Values, actual.managedChart.Spec.Values, "case %q: managedChart values mismatch", tc.name)
+			if tc.expected.plan != nil {
+				var err error
+				actual.plan, err = handler.planClient.Get(upgradeNamespace, tc.expected.plan.Name, metav1.GetOptions{})
+				assert.Nil(t, err)
+				//skip hash comparison
+				actual.plan.Status.LatestHash = ""
+				tc.expected.plan.Status.LatestHash = ""
 			}
-		}
+
+			if tc.expected.upgrade != nil {
+				t.Log(actual.upgrade.Status.Conditions)
+				emptyConditionsTime(tc.expected.upgrade.Status.Conditions)
+				emptyConditionsTime(actual.upgrade.Status.Conditions)
+
+				// A Generated image ID is unpredictable. Verify
+				// the image is there and compare the display name.
+				imageID := actual.upgrade.Status.ImageID
+				if imageID != "" && tc.expected.vmi != nil {
+					tokens := strings.Split(imageID, "/")
+					assert.True(t, len(tokens) == 2)
+					vmi, err := handler.vmImageCache.Get(tokens[0], tokens[1])
+					assert.Nil(t, err)
+					assert.Equal(t, vmi.Spec.DisplayName, tc.expected.vmi.Spec.DisplayName)
+
+					actual.upgrade.Status.ImageID = ""
+				}
+
+				assert.Equal(t, tc.expected.upgrade, actual.upgrade, "case %q", tc.name)
+			}
+
+			if tc.expected.upgradeLog != nil {
+				var err error
+				actual.upgradeLog, err = handler.upgradeLogClient.Get(upgradeNamespace, tc.expected.upgradeLog.Name, metav1.GetOptions{})
+				assert.Nil(t, err)
+
+				assert.Equal(t, tc.expected.upgradeLog, actual.upgradeLog, "case %q", tc.name)
+			}
+
+			if tc.expected.kubevirt != nil {
+				var err error
+				actual.kubevirt, err = handler.kubevirtClient.Get(tc.expected.kubevirt.Namespace, tc.expected.kubevirt.Name, metav1.GetOptions{})
+				assert.Nil(t, err)
+				assert.Equal(t, tc.expected.kubevirt.Spec, actual.kubevirt.Spec, "case %q: kubevirt spec mismatch", tc.name)
+			}
+
+			if tc.expected.managedChart != nil {
+				var err error
+				actual.managedChart, err = handler.managedChartClient.Get(tc.expected.managedChart.Namespace, tc.expected.managedChart.Name, metav1.GetOptions{})
+				if assert.Nil(t, err, "case %q: managedChart get error", tc.name) {
+					assert.Equal(t, tc.expected.managedChart.Spec.Values, actual.managedChart.Spec.Values, "case %q: managedChart values mismatch", tc.name)
+				}
+			}
+		})
+
 	}
 }
 
@@ -1326,42 +1344,45 @@ func TestUpgradeHandler_prepareNodesForUpgrade(t *testing.T) {
 		},
 	}
 	for _, tc := range testCases {
-		objects := make([]runtime.Object, 0, 1+len(tc.given.nodes))
-		objects = append(objects, tc.given.upgrade)
-		for _, node := range tc.given.nodes {
-			objects = append(objects, node)
-		}
-		var clientset = fake.NewSimpleClientset(objects...)
-		var handler = &upgradeHandler{
-			nodeCache:     fakeclients.NodeCache(clientset.CoreV1().Nodes),
-			upgradeClient: fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
-			upgradeCache:  fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
-			planClient:    fakeclients.PlanClient(clientset.UpgradeV1().Plans),
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			objects := make([]runtime.Object, 0, 1+len(tc.given.nodes))
+			objects = append(objects, tc.given.upgrade)
+			for _, node := range tc.given.nodes {
+				objects = append(objects, node)
+			}
+			var clientset = fake.NewSimpleClientset(objects...)
+			var handler = &upgradeHandler{
+				nodeCache:     fakeclients.NodeCache(clientset.CoreV1().Nodes),
+				upgradeClient: fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
+				upgradeCache:  fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
+				planClient:    fakeclients.PlanClient(clientset.UpgradeV1().Plans),
+			}
 
-		var err error
-		err = settings.UpgradeConfigSet.Set(tc.given.setting.Value)
-		assert.Nil(t, err, "case %q", tc.name)
-
-		var actual output
-		actual.upgrade, actual.err = handler.prepareNodesForUpgrade(tc.given.upgrade, "")
-		assert.Equal(t, tc.expected.err, actual.err, "case %q", tc.name)
-
-		// Skip comparing the time in conditions since it's unpredictable.
-		if actual.upgrade != nil {
-			emptyConditionsTime(actual.upgrade.Status.Conditions)
-		}
-		if tc.expected.upgrade != nil {
-			emptyConditionsTime(tc.expected.upgrade.Status.Conditions)
-		}
-
-		assert.Equal(t, tc.expected.upgrade, actual.upgrade, "case %q", tc.name)
-
-		if tc.expected.plan != nil {
-			actual.plan, err = handler.planClient.Get(sucNamespace, tc.expected.plan.Name, metav1.GetOptions{})
+			var err error
+			err = settings.UpgradeConfigSet.Set(tc.given.setting.Value)
 			assert.Nil(t, err, "case %q", tc.name)
-			assert.Equal(t, tc.expected.plan.Spec.Concurrency, actual.plan.Spec.Concurrency, "case %q", tc.name)
-		}
+
+			var actual output
+			actual.upgrade, actual.err = handler.prepareNodesForUpgrade(tc.given.upgrade, "", &harvesterv1.Instructions{})
+			assert.Equal(t, tc.expected.err, actual.err, "case %q", tc.name)
+
+			// Skip comparing the time in conditions since it's unpredictable.
+			if actual.upgrade != nil {
+				emptyConditionsTime(actual.upgrade.Status.Conditions)
+			}
+			if tc.expected.upgrade != nil {
+				emptyConditionsTime(tc.expected.upgrade.Status.Conditions)
+			}
+
+			assert.Equal(t, tc.expected.upgrade, actual.upgrade, "case %q", tc.name)
+
+			if tc.expected.plan != nil {
+				actual.plan, err = handler.planClient.Get(sucNamespace, tc.expected.plan.Name, metav1.GetOptions{})
+				assert.Nil(t, err, "case %q", tc.name)
+				assert.Equal(t, tc.expected.plan.Spec.Concurrency, actual.plan.Spec.Concurrency, "case %q", tc.name)
+			}
+		})
+
 	}
 }
 
@@ -1580,4 +1601,214 @@ func TestDeleteUsedVersion(t *testing.T) {
 			assert.Equal(t, testCase.deleted, len(versions.Items) == 0)
 		})
 	}
+}
+
+func Test_UpgradeWithSkipImagesInstruction(t *testing.T) {
+	assert := require.New(t)
+	upgradeObj := newTestUpgradeBuilder().
+		LogReadyCondition(v1.ConditionFalse, "Disabled", "Upgrade observability is administratively disabled").
+		InitStatus().
+		ImageReadyCondition(v1.ConditionTrue, "", "").
+		RepoProvisionedCondition(v1.ConditionTrue, "", "").
+		WithInstructions(harvesterv1.Instructions{SkipImages: true}).
+		WithAnnotation(skipVersionCheckAnnotation, "true").
+		Build()
+	version := newVersionBuilder(testVersion).Build()
+	vmi := newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage, testVersion)
+	cluster := newCluster(util.FleetLocalNamespaceName, util.LocalClusterName)
+	nodes := []*v1.Node{
+		newNodeBuilder("node-1").Managed().ControlPlane().Build(),
+		newNodeBuilder("node-2").Managed().ControlPlane().Build(),
+		newNodeBuilder("node-3").Managed().ControlPlane().Build(),
+	}
+
+	runtimeObjs := []runtime.Object{
+		upgradeObj,
+		version,
+		vmi,
+		cluster,
+	}
+	for _, node := range nodes {
+		runtimeObjs = append(runtimeObjs, node)
+	}
+
+	clientset := fake.NewSimpleClientset(runtimeObjs...)
+
+	handler := &upgradeHandler{
+		namespace:          harvesterSystemNamespace,
+		nodeCache:          fakeclients.NodeCache(clientset.CoreV1().Nodes),
+		planClient:         fakeclients.PlanClient(clientset.UpgradeV1().Plans),
+		planCache:          fakeclients.PlanCache(clientset.UpgradeV1().Plans),
+		upgradeClient:      fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
+		upgradeCache:       fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
+		upgradeLogClient:   fakeclients.UpgradeLogClient(clientset.HarvesterhciV1beta1().UpgradeLogs),
+		versionClient:      fakeclients.VersionClient(clientset.HarvesterhciV1beta1().Versions),
+		versionCache:       fakeclients.VersionCache(clientset.HarvesterhciV1beta1().Versions),
+		vmClient:           fakeclients.VirtualMachineClient(clientset.KubevirtV1().VirtualMachines),
+		vmImageClient:      fakeclients.VirtualMachineImageClient(clientset.HarvesterhciV1beta1().VirtualMachineImages),
+		vmImageCache:       fakeclients.VirtualMachineImageCache(clientset.HarvesterhciV1beta1().VirtualMachineImages),
+		vmCache:            fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
+		jobClient:          fakeclients.JobClient(clientset.BatchV1().Jobs),
+		jobCache:           fakeclients.JobCache(clientset.BatchV1().Jobs),
+		kubevirtClient:     fakeclients.KubeVirtClient(clientset.KubevirtV1().KubeVirts),
+		kubevirtCache:      fakeclients.KubeVirtCache(clientset.KubevirtV1().KubeVirts),
+		serviceClient:      fakeclients.ServiceClient(clientset.CoreV1().Services),
+		lhSettingCache:     fakeclients.LonghornSettingCache(clientset.LonghornV1beta2().Settings),
+		lhSettingClient:    fakeclients.LonghornSettingClient(clientset.LonghornV1beta2().Settings),
+		managedChartCache:  fakeclients.ManagedChartCache(clientset.ManagementV3().ManagedCharts),
+		managedChartClient: fakeclients.ManagedChartClient(clientset.ManagementV3().ManagedCharts),
+		clusterClient:      fakeclients.ClusterClient(clientset.ProvisioningV1().Clusters),
+		clusterCache:       fakeclients.ClusterCache(clientset.ProvisioningV1().Clusters),
+		deploymentClient:   fakeclients.DeploymentClient(clientset.AppsV1().Deployments),
+		deploymentCache:    fakeclients.DeploymentCache(clientset.AppsV1().Deployments),
+		scClient:           fakeclients.StorageClassClient(clientset.StorageV1().StorageClasses),
+		scCache:            fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
+	}
+	obj, err := handler.OnChanged("", upgradeObj)
+	assert.NoError(err)
+	// verify nodes prepared conditions are set
+	assert.True(harvesterv1.NodesPrepared.IsTrue(obj))
+
+	// ensure all NodeStatus reflect correct state
+	for _, node := range nodes {
+		nodeStatus, ok := obj.Status.NodeStatuses[node.Name]
+		assert.True(ok)
+		assert.Equal(nodeStatus.Message, skipImagesMessage)
+	}
+}
+
+func Test_UpgradeWithSkipManifestInstruction(t *testing.T) {
+	assert := require.New(t)
+	upgradeObj := newTestUpgradeBuilder().
+		LogReadyCondition(v1.ConditionFalse, "Disabled", "Upgrade observability is administratively disabled").
+		InitStatus().
+		ImageReadyCondition(v1.ConditionTrue, "", "").
+		RepoProvisionedCondition(v1.ConditionTrue, "", "").
+		NodesPreparedCondition(v1.ConditionTrue, "", "").
+		WithInstructions(harvesterv1.Instructions{SkipManifests: true}).
+		WithAnnotation(skipVersionCheckAnnotation, "true").
+		Build()
+	version := newVersionBuilder(testVersion).Build()
+	vmi := newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage, testVersion)
+	cluster := newCluster(util.FleetLocalNamespaceName, util.LocalClusterName)
+	nodes := []*v1.Node{
+		newNodeBuilder("node-1").Managed().ControlPlane().Build(),
+		newNodeBuilder("node-2").Managed().ControlPlane().Build(),
+		newNodeBuilder("node-3").Managed().ControlPlane().Build(),
+	}
+
+	runtimeObjs := []runtime.Object{
+		upgradeObj,
+		version,
+		vmi,
+		cluster,
+	}
+	for _, node := range nodes {
+		runtimeObjs = append(runtimeObjs, node)
+	}
+
+	clientset := fake.NewSimpleClientset(runtimeObjs...)
+
+	handler := &upgradeHandler{
+		namespace:          harvesterSystemNamespace,
+		nodeCache:          fakeclients.NodeCache(clientset.CoreV1().Nodes),
+		planClient:         fakeclients.PlanClient(clientset.UpgradeV1().Plans),
+		planCache:          fakeclients.PlanCache(clientset.UpgradeV1().Plans),
+		upgradeClient:      fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
+		upgradeCache:       fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
+		upgradeLogClient:   fakeclients.UpgradeLogClient(clientset.HarvesterhciV1beta1().UpgradeLogs),
+		versionClient:      fakeclients.VersionClient(clientset.HarvesterhciV1beta1().Versions),
+		versionCache:       fakeclients.VersionCache(clientset.HarvesterhciV1beta1().Versions),
+		vmClient:           fakeclients.VirtualMachineClient(clientset.KubevirtV1().VirtualMachines),
+		vmImageClient:      fakeclients.VirtualMachineImageClient(clientset.HarvesterhciV1beta1().VirtualMachineImages),
+		vmImageCache:       fakeclients.VirtualMachineImageCache(clientset.HarvesterhciV1beta1().VirtualMachineImages),
+		vmCache:            fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
+		jobClient:          fakeclients.JobClient(clientset.BatchV1().Jobs),
+		jobCache:           fakeclients.JobCache(clientset.BatchV1().Jobs),
+		kubevirtClient:     fakeclients.KubeVirtClient(clientset.KubevirtV1().KubeVirts),
+		kubevirtCache:      fakeclients.KubeVirtCache(clientset.KubevirtV1().KubeVirts),
+		serviceClient:      fakeclients.ServiceClient(clientset.CoreV1().Services),
+		lhSettingCache:     fakeclients.LonghornSettingCache(clientset.LonghornV1beta2().Settings),
+		lhSettingClient:    fakeclients.LonghornSettingClient(clientset.LonghornV1beta2().Settings),
+		managedChartCache:  fakeclients.ManagedChartCache(clientset.ManagementV3().ManagedCharts),
+		managedChartClient: fakeclients.ManagedChartClient(clientset.ManagementV3().ManagedCharts),
+		clusterClient:      fakeclients.ClusterClient(clientset.ProvisioningV1().Clusters),
+		clusterCache:       fakeclients.ClusterCache(clientset.ProvisioningV1().Clusters),
+		deploymentClient:   fakeclients.DeploymentClient(clientset.AppsV1().Deployments),
+		deploymentCache:    fakeclients.DeploymentCache(clientset.AppsV1().Deployments),
+		scClient:           fakeclients.StorageClassClient(clientset.StorageV1().StorageClasses),
+		scCache:            fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
+	}
+	obj, err := handler.OnChanged("", upgradeObj)
+	assert.NoError(err)
+	assert.True(harvesterv1.SystemServicesUpgraded.IsTrue(obj))
+}
+
+func Test_UpgradeWithSkippedRKE2AndHarvesterOS(t *testing.T) {
+	assert := require.New(t)
+	upgradeObj := newTestUpgradeBuilder().
+		LogReadyCondition(v1.ConditionFalse, "Disabled", "Upgrade observability is administratively disabled").
+		InitStatus().
+		ImageReadyCondition(v1.ConditionTrue, "", "").
+		RepoProvisionedCondition(v1.ConditionTrue, "", "").
+		NodesPreparedCondition(v1.ConditionTrue, "", "").
+		WithInstructions(harvesterv1.Instructions{SkipHarvesterOS: true, SkipRKE2: true}).
+		ChartUpgradeStatus(v1.ConditionTrue, "", "").
+		WithAnnotation(skipVersionCheckAnnotation, "true").
+		Build()
+	version := newVersionBuilder(testVersion).Build()
+	vmi := newTestExistingVirtualMachineImage(upgradeNamespace, testUpgradeImage, testVersion)
+	cluster := newCluster(util.FleetLocalNamespaceName, util.LocalClusterName)
+	nodes := []*v1.Node{
+		newNodeBuilder("node-1").Managed().ControlPlane().Build(),
+		newNodeBuilder("node-2").Managed().ControlPlane().Build(),
+		newNodeBuilder("node-3").Managed().ControlPlane().Build(),
+	}
+
+	runtimeObjs := []runtime.Object{
+		upgradeObj,
+		version,
+		vmi,
+		cluster,
+	}
+	for _, node := range nodes {
+		runtimeObjs = append(runtimeObjs, node)
+	}
+
+	clientset := fake.NewSimpleClientset(runtimeObjs...)
+
+	handler := &upgradeHandler{
+		namespace:          harvesterSystemNamespace,
+		nodeCache:          fakeclients.NodeCache(clientset.CoreV1().Nodes),
+		planClient:         fakeclients.PlanClient(clientset.UpgradeV1().Plans),
+		planCache:          fakeclients.PlanCache(clientset.UpgradeV1().Plans),
+		upgradeClient:      fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
+		upgradeCache:       fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
+		upgradeLogClient:   fakeclients.UpgradeLogClient(clientset.HarvesterhciV1beta1().UpgradeLogs),
+		versionClient:      fakeclients.VersionClient(clientset.HarvesterhciV1beta1().Versions),
+		versionCache:       fakeclients.VersionCache(clientset.HarvesterhciV1beta1().Versions),
+		vmClient:           fakeclients.VirtualMachineClient(clientset.KubevirtV1().VirtualMachines),
+		vmImageClient:      fakeclients.VirtualMachineImageClient(clientset.HarvesterhciV1beta1().VirtualMachineImages),
+		vmImageCache:       fakeclients.VirtualMachineImageCache(clientset.HarvesterhciV1beta1().VirtualMachineImages),
+		vmCache:            fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
+		jobClient:          fakeclients.JobClient(clientset.BatchV1().Jobs),
+		jobCache:           fakeclients.JobCache(clientset.BatchV1().Jobs),
+		kubevirtClient:     fakeclients.KubeVirtClient(clientset.KubevirtV1().KubeVirts),
+		kubevirtCache:      fakeclients.KubeVirtCache(clientset.KubevirtV1().KubeVirts),
+		serviceClient:      fakeclients.ServiceClient(clientset.CoreV1().Services),
+		lhSettingCache:     fakeclients.LonghornSettingCache(clientset.LonghornV1beta2().Settings),
+		lhSettingClient:    fakeclients.LonghornSettingClient(clientset.LonghornV1beta2().Settings),
+		managedChartCache:  fakeclients.ManagedChartCache(clientset.ManagementV3().ManagedCharts),
+		managedChartClient: fakeclients.ManagedChartClient(clientset.ManagementV3().ManagedCharts),
+		clusterClient:      fakeclients.ClusterClient(clientset.ProvisioningV1().Clusters),
+		clusterCache:       fakeclients.ClusterCache(clientset.ProvisioningV1().Clusters),
+		deploymentClient:   fakeclients.DeploymentClient(clientset.AppsV1().Deployments),
+		deploymentCache:    fakeclients.DeploymentCache(clientset.AppsV1().Deployments),
+		scClient:           fakeclients.StorageClassClient(clientset.StorageV1().StorageClasses),
+		scCache:            fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
+	}
+
+	obj, err := handler.OnChanged("", upgradeObj)
+	assert.NoError(err)
+	assert.True(harvesterv1.UpgradeCompleted.IsTrue(obj))
 }
