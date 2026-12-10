@@ -2,8 +2,12 @@ package node
 
 import (
 	"testing"
+	"time"
 
+	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,6 +17,10 @@ import (
 	"k8s.io/client-go/dynamic"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
+	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
+	"github.com/harvester/harvester/pkg/util"
 )
 
 // newUpgradePlan returns a minimal unstructured UpgradePlan with the given
@@ -162,4 +170,73 @@ func TestIsOnUpgradeV2DoesNotPanicOnEmptyList(t *testing.T) {
 		_, err := c.Resource(upgradePlanGVR).List(t.Context(), metav1.ListOptions{})
 		assert.NoError(t, err)
 	})
+}
+
+// fakeNodes is a NodeController that only keeps the last status update and notes requeues.
+type fakeNodes struct {
+	ctlcorev1.NodeController
+	node     *corev1.Node           // as of the last status update
+	drained  corev1.ConditionStatus // status of its Drained condition
+	requeued bool
+}
+
+func (f *fakeNodes) UpdateStatus(node *corev1.Node) (*corev1.Node, error) {
+	f.node = node
+	if cond := util.FindNodeStatusCondition(node.Status.Conditions, HarvesterNodeCondDrained); cond != nil {
+		f.drained = cond.Status
+	}
+	return node, nil
+}
+
+func (f *fakeNodes) EnqueueAfter(string, time.Duration) { f.requeued = true }
+
+// noUpgrades is an UpgradeClient that finds no Upgrade.
+type noUpgrades struct{ ctlharvesterv1.UpgradeClient }
+
+func (noUpgrades) List(string, metav1.ListOptions) (*harvesterv1.UpgradeList, error) {
+	return &harvesterv1.UpgradeList{}, nil
+}
+
+// Regression test for harvester/harvester#12361: checkNodeReady panicked on a
+// Ready=Unknown node that has the drain taint but no Drained condition.
+func TestCheckNodeReadyCreatesMissingDrainedCondition(t *testing.T) {
+	tests := []struct {
+		name        string
+		taints      []corev1.Taint
+		wantDrained corev1.ConditionStatus // created by the first reconcile, kept by the second
+		wantRequeue bool
+	}{
+		{name: "drain taint", taints: []corev1.Taint{kubevirtDrainTaint}, wantDrained: corev1.ConditionFalse, wantRequeue: true},
+		{name: "drain and out-of-service taints", taints: []corev1.Taint{kubevirtDrainTaint, nonGracefulTaint}, wantDrained: corev1.ConditionTrue},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := &corev1.Node{Spec: corev1.NodeSpec{Taints: tt.taints}}
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionUnknown}}
+			nodes := &fakeNodes{}
+			h := &nodeDownHandler{nodes: nodes, upgrades: noUpgrades{}}
+
+			// first reconcile: no panic, the missing condition is created
+			require.NoError(t, h.checkNodeReady(node))
+			require.Equal(t, tt.wantDrained, nodes.drained)
+
+			// second reconcile: waits for the VM migration timeout, or has nothing left to do
+			require.NoError(t, h.checkNodeReady(nodes.node))
+			assert.Equal(t, tt.wantDrained, nodes.drained)
+			assert.Equal(t, tt.wantRequeue, nodes.requeued)
+		})
+	}
+}
+
+// A node that already has the drain taint is still given the period to come back.
+func TestCheckNodeReadyWaitsForPeriod(t *testing.T) {
+	node := &corev1.Node{Spec: corev1.NodeSpec{Taints: []corev1.Taint{kubevirtDrainTaint}}}
+	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionUnknown, LastTransitionTime: metav1.Now()}}
+	nodes := &fakeNodes{}
+	h := &nodeDownHandler{nodes: nodes, upgrades: noUpgrades{}}
+
+	require.NoError(t, h.checkNodeReady(node))
+	assert.Empty(t, nodes.drained, "the condition must not be created before the period has passed")
+	assert.True(t, nodes.requeued)
 }
