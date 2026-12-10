@@ -510,6 +510,11 @@ save_configs()
     save_dir=${TARGET}/oem
 
     # When saving files to /oem, do not use yaml as the extension name because cos-setup will load them.
+    if [ "$HARVESTER_MODE" = "install" ]; then
+        # lsblk reads filesystem properties from udev after partitioning/mkfs.
+        udevadm settle --timeout=30
+        harvester-installer record-install-disks --config "$HARVESTER_CONFIG" --oem-mount "$save_dir"
+    fi
     if [ -e "$HARVESTER_CONFIG" ]; then
         # harvester.config has to be stored in /oem/, it will be use by the harv-update-rke2-server-url script
         cp $HARVESTER_CONFIG $save_dir/harvester.config
