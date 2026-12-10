@@ -198,6 +198,15 @@ sparsify_passive_img()
     echo "  now: $(du -h ${STATEDIR}/cOS/passive.img)"
 }
 
+preload_rke2_core_images() {
+    echo "Preloading RKE2 core images..."
+    readonly RKE2_IMAGES_DIR="/var/lib/rancher/rke2/agent/images"
+    echo "Copying RKE2 images to the target location..."
+    mkdir -p $TARGET/$RKE2_IMAGES_DIR
+    rsync -ahv --progress ${ISOMNT}/bundle/harvester/images/rke2-images.*.tar.zst $TARGET/$RKE2_IMAGES_DIR
+    touch $TARGET/$RKE2_IMAGES_DIR/.cache.json
+}
+
 preload_rke2_images()
 {
     preload=$(ls ${ISOMNT}/bundle/harvester/images/*.tar.zst 2>/dev/null || true)
@@ -212,9 +221,9 @@ preload_rke2_images()
         INSTALL_MODE="ISO"
     fi
 
-    readonly RKE2_IMAGES_DIR="/var/lib/rancher/rke2/agent/images"
     readonly TMP_IMAGES_DIR="/var/lib/rancher/tmp/images"
     readonly IMAGES_LISTS_DIR="/tmp/images-lists"
+    readonly RKE2_IMAGES_DIR="/var/lib/rancher/rke2/agent/images"
     local rancher_system_default_registry
     rancher_system_default_registry=$(yq -e e '.rancherSystemDefaultRegistry // ""' /etc/harvester-release.yaml)
     if [[ "${rancher_system_default_registry}" == */ ]]; then
@@ -222,145 +231,15 @@ preload_rke2_images()
         exit 1
     fi
 
-    mkdir -p $TARGET/$RKE2_IMAGES_DIR
     mkdir -p $TARGET/$TMP_IMAGES_DIR
     mkdir -p $TARGET/$IMAGES_LISTS_DIR
+    mkdir -p $TARGET/$RKE2_IMAGES_DIR
 
-    # If the installation mode is ISO, use rsync instead of bind-mount to mitigate the potential installation failure due to slow media
-    # Otherwise (PXE), use bind-mount directly to speed up the process
-    if [ "$INSTALL_MODE" = "ISO" ]; then
-        echo "Copying RKE2 images to the target location..."
-        rsync -ahv --progress ${ISOMNT}/bundle/harvester/images/rke2-images.*.tar.zst $TARGET/$RKE2_IMAGES_DIR
-        echo "Copying remaining images temporary location..."
-        rsync -ahv --progress ${ISOMNT}/bundle/harvester/images/ $TARGET/$TMP_IMAGES_DIR
-        rsync -ahv --progress ${ISOMNT}/bundle/harvester/images-lists/ $TARGET/$IMAGES_LISTS_DIR
-    else
-        echo "Bind-mount images directory to the target location..."
-        rsync -ahv --progress ${ISOMNT}/bundle/harvester/images/rke2-images.*.tar.zst $TARGET/$RKE2_IMAGES_DIR
-        mount --bind ${ISOMNT}/bundle/harvester/images $TARGET/$TMP_IMAGES_DIR
-        mount --bind ${ISOMNT}/bundle/harvester/images-lists $TARGET/$IMAGES_LISTS_DIR
-    fi
+    # Copy files to agent directory
+    rsync -ahv --progress ${ISOMNT}/bundle/harvester/images/ $TARGET/$RKE2_IMAGES_DIR
+    rsync -ahv --progress ${ISOMNT}/bundle/harvester/images-lists/ $TARGET/$IMAGES_LISTS_DIR
+    touch $TARGET/$RKE2_IMAGES_DIR/.cache.json
 
-    cd $TARGET
-    mount --bind /dev dev
-    mount --bind /proc proc
-    mount --rbind /sys sys
-
-    echo "Loading images. This may take a few minutes..."
-    install_mode="$INSTALL_MODE" \
-      tmp_images_dir="$TMP_IMAGES_DIR" \
-      images_lists_dir="$IMAGES_LISTS_DIR" \
-      rancher_system_default_registry="$rancher_system_default_registry" \
-      chroot . /bin/bash <<"EOF"
-      set -e
-
-      wait_for_containerd_ready()
-      {
-        local description=${1:-containerd}
-
-        echo "Waiting for ${description} to be ready..."
-        until ctr --connect-timeout 1s version&>/dev/null
-        do
-            sleep 1
-        done
-        echo "${description} is ready."
-      }
-
-      inst_tmp=$(mktemp -d -p /usr/local)
-      trap "rm -rf $inst_tmp" exit
-
-      # extract RKE2 tarball from image
-      image_list=$(ls /var/lib/rancher/agent/images/rancherd-bootstrap-images-*.txt | head -n 1)
-      if [ -z "$image_list" ]; then
-        echo "[ERROR] Fail to get rancherd bootstrap images list."
-        exit 1
-      fi
-      rke2_image=$(grep -m 1 '/rancher/system-agent-installer-rke2:' "$image_list")
-      wharfie --images-dir /var/lib/rancher/agent/images/ "$rke2_image" "$inst_tmp"
-
-      # extract RKE2 binary
-      rke2_tmp="$inst_tmp/rke2"
-      if [ ${HOSTTYPE} = "aarch64" ]
-      then
-        mkdir -p $rke2_tmp && tar xf $inst_tmp/rke2.linux-arm64.tar.gz -C $rke2_tmp
-      else
-        mkdir -p $rke2_tmp && tar xf $inst_tmp/rke2.linux-amd64.tar.gz -C $rke2_tmp
-      fi
-
-      rke2_args=(server)
-      if [ -n "$rancher_system_default_registry" ]; then
-        rke2_args+=(--system-default-registry "$rancher_system_default_registry")
-      fi
-      "$rke2_tmp/bin/rke2" "${rke2_args[@]}" &> /rke2.log &
-
-      export PATH=/var/lib/rancher/rke2/bin:$PATH
-      export CONTAINERD_ADDRESS=/run/k3s/containerd/containerd.sock
-
-      wait_for_containerd_ready "temporary RKE2 containerd"
-
-      echo "Stop RKE2 and remove temporary RKE2 files..."
-      pkill rke2
-      rm -f /rke2.log
-      rm -f /etc/rancher/rke2/rke2.yaml
-      rm -rf /var/lib/rancher/rke2/server
-      rm -rf /var/lib/rancher/rke2/agent/pod-manifests/*
-
-      echo "Start containerd..."
-      containerd -c /var/lib/rancher/rke2/agent/etc/containerd/config.toml -a $CONTAINERD_ADDRESS --state /run/k3s/containerd --root /var/lib/rancher/rke2/agent/containerd &> /containerd.log &
-
-      wait_for_containerd_ready "standalone containerd"
-
-      # Load images. ctr import is synchronous, so no polling is needed afterward.
-      shopt -s nullglob
-      image_archives=("$tmp_images_dir"/*.tar.zst)
-      if [ "${#image_archives[@]}" -eq 0 ]; then
-        echo "No image archives found in $tmp_images_dir" >&2
-        exit 1
-      fi
-
-      import_log="$inst_tmp/ctr-import.log"
-      total=${#image_archives[@]}
-      current=0
-      for archive in "${image_archives[@]}"; do
-        current=$((current + 1))
-        name=${archive##*/}
-        started=$SECONDS
-
-        echo "Importing image archive ${current}/${total}: ${name}..."
-        if ! ctr -n k8s.io images import --no-unpack "$archive" >"$import_log" 2>&1; then
-          echo "Failed to import image archive: ${name}" >&2
-          cat "$import_log" >&2
-          exit 1
-        fi
-        echo "Imported ${name} in $((SECONDS - started)) seconds."
-      done
-
-      # Verify once that the imported archives contain every expected image.
-      image_lists=("$images_lists_dir"/*.txt)
-      if [ -e "${image_lists[0]}" ]; then
-        ctr-check-images.sh "${image_lists[@]}"
-      fi
-
-      echo "Stop containerd..."
-      pkill containerd
-      rm -f /containerd.log
-EOF
-
-    until umount dev&>/dev/null
-    do
-        sleep 1
-    done
-    umount proc
-    cd - &> /dev/null
-    if [ "$INSTALL_MODE" = "ISO" ]; then
-        rm -rf ${TARGET}/${RKE2_IMAGES_DIR}/*
-        rm -rf ${TARGET}/${TMP_IMAGES_DIR}
-        rm -rf ${TARGET}/${IMAGES_LISTS_DIR}/*
-    else
-        rm -rf ${TARGET}/${RKE2_IMAGES_DIR}/*
-        umount ${TARGET}/${TMP_IMAGES_DIR}
-        umount ${TARGET}/${IMAGES_LISTS_DIR}
-    fi
 }
 
 preload_rancherd_images()
@@ -372,6 +251,7 @@ preload_rancherd_images()
 
     mkdir -p $TARGET/var/lib/rancher/agent/images
     cp ${ISOMNT}/bundle/rancherd/images/* $TARGET/var/lib/rancher/agent/images
+    touch $TARGET/$RKE2_IMAGES_DIR/.cache.json
 }
 
 defer_preload_images()
@@ -379,6 +259,7 @@ defer_preload_images()
     echo "Save image tarball(s) to $TARGET/var/lib/rancher/rke2/agent/images"
     mkdir -p $TARGET/var/lib/rancher/rke2/agent/images
     cp ${ISOMNT}/bundle/harvester/images/*.tar.zst $TARGET/var/lib/rancher/rke2/agent/images
+    touch $TARGET/$RKE2_IMAGES_DIR/.cache.json
 }
 
 do_preload()
@@ -397,9 +278,15 @@ do_preload()
         # Preload images after the installing node reboots and RKE2 starts
         defer_preload_images
     else
-        # Preload all images now
-        preload_rancherd_images
-        preload_rke2_images
+        if [ "$HARVESTER_MODE" = "join" ]; then
+            echo "only preloading rancherd images"
+            preload_rancherd_images
+            preload_rke2_core_images
+        else
+            echo "preloading all images"
+            preload_rancherd_images
+            preload_rke2_images
+        fi
     fi
 
     for i in ${BIND_MOUNTS[@]}; do
