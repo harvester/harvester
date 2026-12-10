@@ -13,6 +13,7 @@ import (
 	rancherv3 "github.com/rancher/rancher/pkg/generated/controllers/management.cattle.io/v3"
 	ctlappsv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/apps/v1"
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
+	"github.com/rancher/wrangler/v3/pkg/relatedresource"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,7 +41,6 @@ const (
 	ingressExposeServiceName = "ingress-expose"
 	traefikServiceName       = "rke2-traefik"
 	systemNamespacesSetting  = "system-namespaces"
-	tlsCNPrefix              = "listener.cattle.io/cn-"
 
 	keyKubevipRequestIP             = "kube-vip.io/requestedIP"
 	keyKubevipHwaddr                = "kube-vip.io/hwaddr"
@@ -81,6 +81,7 @@ type Handler struct {
 	DynamicClient            dynamic.Interface
 	ctx                      context.Context
 	RestConfig               *rest.Config
+	enqueueSecretAfter       func(namespace, name string, duration time.Duration)
 }
 
 type VIPConfig struct {
@@ -136,11 +137,13 @@ func Register(ctx context.Context, management *config.Management, options config
 			DynamicClient:            dynamicClient,
 			ctx:                      ctx,
 			RestConfig:               management.RestConfig,
+			enqueueSecretAfter:       secrets.EnqueueAfter,
 		}
 
 		nodes.OnChange(ctx, controllerRancherName, h.PodResourcesOnChanged)
 		rancherSettings.OnChange(ctx, controllerRancherName, h.RancherSettingOnChange)
 		secrets.OnChange(ctx, controllerRancherName, h.TLSSecretOnChange)
+		relatedresource.Watch(ctx, vipCertificateWatcherName, h.resolveVIPCertificate, secrets, secrets, configmaps)
 		deployments.OnChange(ctx, controllerCAPIDeployment, h.PatchCAPIDeployment)
 		rancherTokens.OnChange(ctx, controllerRancherName, h.RancherTokenOnChange)
 		namespaces.OnRemove(ctx, controllerNamespaceName, h.onNamespaceRemoved)

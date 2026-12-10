@@ -2,6 +2,7 @@ package setting
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -32,8 +33,13 @@ func (h *Handler) syncSSLCertificate(setting *harvesterv1.Setting) error {
 	return h.updateCertificates(sslCertificate)
 }
 
+// resetCertificates serves the VIP with the certificate maintained by the
+// rancher controller, which is signed by the internal CA of Rancher.
 func (h *Handler) resetCertificates() error {
-	if err := h.updateTraefikTLSStore(util.InternalTLSSecretName); err != nil {
+	if _, err := h.secretCache.Get(util.CattleSystemNamespaceName, util.VIPTLSSecretName); err != nil {
+		return fmt.Errorf("VIP certificate %s/%s is not ready: %w", util.CattleSystemNamespaceName, util.VIPTLSSecretName, err)
+	}
+	if err := h.updateTraefikTLSStore(util.VIPTLSSecretName); err != nil {
 		return err
 	}
 	return h.redeploySSLCertificateWorkload()

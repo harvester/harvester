@@ -8,7 +8,8 @@
 #
 #   * chart versions come from rancher/rancher's build.yaml (the single source
 #     of truth for the bundled dependency chart versions), and
-#   * app versions come from each chart's Chart.yaml in rancher/charts.
+#   * app versions come from the Chart.yaml in each chart's tarball in
+#     rancher/charts.
 #
 # For example:
 #
@@ -73,8 +74,10 @@ fetch_url()
 }
 
 # update_chart_app_versions <branch> <name> <chart_version> <output_file>
-# Fetches <name>/<chart_version>/Chart.yaml from rancher/charts, validates the
-# chart version matches, and records the chart and app versions in output_file.
+# Fetches the <name>-<chart_version>.tgz tarball from rancher/charts, validates
+# the chart version in its Chart.yaml matches, and records the chart and app
+# versions in output_file. The tarball is used because release-v2.16 and later
+# branches no longer carry the unpacked charts.
 update_chart_app_versions()
 {
   local branch=$1
@@ -82,12 +85,16 @@ update_chart_app_versions()
   local chart_version=$3
   local output_file=$4
 
+  local chart_tgz
   local chart_yaml
+  chart_tgz=$(mktemp)
   chart_yaml=$(mktemp)
 
-  local url="${CHARTS_RAW_BASE}/${branch}/charts/${name}/${chart_version}/Chart.yaml"
+  local url="${CHARTS_RAW_BASE}/${branch}/assets/${name}/${name}-${chart_version}.tgz"
   echo "Reading ${name} ${chart_version}: ${url}"
-  fetch_url "$url" "$chart_yaml"
+  fetch_url "$url" "$chart_tgz"
+  tar -xzOf "$chart_tgz" "${name}/Chart.yaml" > "$chart_yaml"
+  rm -f "$chart_tgz"
 
   local actual_version
   actual_version="$(yq e '.version' "$chart_yaml")"
