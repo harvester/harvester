@@ -34,6 +34,6 @@ dependencies:
   version: 0.1.1
 - name: harvester-node-manager
   repository: https://charts.harvesterhci.io
-  version: 1.11.0-dev.0
-digest: sha256:9ef41b3db7b99160bf9585f7bb4e56d5c8c2936fb68f6d03664f2759e621d7ed
-generated: "2026-11-27T09:11:29.615713977+08:00"
+  version: 1.11.0-dev.1
+digest: sha256:2840b6999595628764a4803722492bd1d0cd6a5db1376b3b765e8d1d5e4ef008
+generated: "2026-12-08T15:45:29.210286726+08:00"
