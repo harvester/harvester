@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"strings"
+	"slices"
 	"time"
 
 	ctlappsv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/apps/v1"
@@ -24,6 +24,11 @@ import (
 	"github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/util"
 	utilHelm "github.com/harvester/harvester/pkg/util/helm"
+)
+
+const (
+	clusterRepoNamespace  = "cattle-system"
+	clusterRepoDeployment = "harvester-cluster-repo"
 )
 
 var (
@@ -124,7 +129,7 @@ func (h *vmImageDownloaderHandler) OnChanged(_ string, downloader *harvesterv1.V
 		Reason:             "VM Image Downloader Ready",
 		Message:            "The corresponding deployment and service are ready",
 	}
-	updatedConditions := updateConds(downloaderCpy.Status.Conditions, conds)
+	updatedConditions := updateConds(clearCreateError(downloaderCpy.Status.Conditions), conds)
 	downloaderCpy.Status.Conditions = updatedConditions
 	downloaderCpy.Status.Status = harvesterv1.ImageDownloaderStatusReady
 	downloaderCpy.Status.DownloadURL = downloadURL
@@ -160,12 +165,19 @@ func (h *vmImageDownloaderHandler) OnRemoved(_ string, downloader *harvesterv1.V
 
 func (h *vmImageDownloaderHandler) getOrCreateDownloaderDeployment(deploymentName string, vmImage *harvesterv1.VirtualMachineImage, downloader *harvesterv1.VirtualMachineImageDownloader) (*appsv1.Deployment, error) {
 	deployment, err := h.deploymentClient.Get(downloader.Namespace, deploymentName, metav1.GetOptions{})
-	if err != nil {
-		logrus.Infof("Failed to get deployment %s: %v", deploymentName, err)
-		if apierrors.IsNotFound(err) {
-			return h.createDownloaderDeployment(deploymentName, vmImage, downloader)
-		}
+	if err == nil {
+		return deployment, nil
+	}
+
+	logrus.Infof("Failed to get deployment %s: %v", deploymentName, err)
+	if !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("failed to get deployment %s: %v", deploymentName, err)
+	}
+
+	deployment, err = h.createDownloaderDeployment(deploymentName, vmImage, downloader)
+	if err != nil {
+		h.recordCreateError(downloader, err)
+		return nil, err
 	}
 	return deployment, nil
 }
@@ -179,8 +191,15 @@ func (h *vmImageDownloaderHandler) createDownloaderDeployment(deploymentName str
 		return nil, fmt.Errorf("failed to get volume mode of pvc %s", vmImage.Name)
 	}
 	volMode := pvc.Spec.VolumeMode
-	clusterRepoImageStr := h.getClusterRepoImage()
-	initContainer := h.genInitContainer(volMode, vmImage.Name)
+	clusterRepoImageStr, err := h.getClusterRepoImage()
+	if err != nil {
+		return nil, err
+	}
+	virtHandlerImageStr, err := h.getVirtHandlerImage()
+	if err != nil {
+		return nil, err
+	}
+	initContainer := h.genInitContainer(volMode, vmImage.Name, virtHandlerImageStr)
 	affinity := h.getAffinity(pvc)
 
 	replicaNum := int32(1)
@@ -317,32 +336,86 @@ func (h *vmImageDownloaderHandler) getAffinity(pvc *corev1.PersistentVolumeClaim
 	return affinity
 }
 
-func (h *vmImageDownloaderHandler) getVirtHandlerImage() string {
+// getVirtHandlerImage returns the virt-handler image, which provides
+// qemu-img for the init container that converts the image volume.
+func (h *vmImageDownloaderHandler) getVirtHandlerImage() (string, error) {
 	image, err := utilHelm.FetchImageFromHelmValues(h.clientSet,
 		util.HarvesterSystemNamespaceName,
 		util.HarvesterChartReleaseName,
 		[]string{"kubevirt-operator", "containers", "handler", "image"})
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("failed to get the virt-handler image: %w", err)
 	}
-	targetImage := fmt.Sprintf("%s:%s", image.Repository, image.Tag)
-	return targetImage
+	name := image.ImageName()
+	if name == "" {
+		return "", fmt.Errorf("virt-handler image is incomplete: repository %q, tag %q", image.Repository, image.GetTag())
+	}
+	return name, nil
 }
 
-func (h *vmImageDownloaderHandler) getClusterRepoImage() string {
-	deployContent, err := h.clientSet.AppsV1().Deployments("cattle-system").Get(context.TODO(), "harvester-cluster-repo", metav1.GetOptions{})
+// getClusterRepoImage returns the image of the harvester-cluster-repo
+// Deployment, whose nginx serves the exported image. The image is used as it
+// is: its registry and repository path depend on how the cluster was
+// installed, so they are not checked.
+func (h *vmImageDownloaderHandler) getClusterRepoImage() (string, error) {
+	deploy, err := h.clientSet.AppsV1().Deployments(clusterRepoNamespace).Get(context.TODO(), clusterRepoDeployment, metav1.GetOptions{})
 	if err != nil {
-		logrus.Errorf("Failed to get the harvester-cluster-repo deployment: %v", err)
-		return ""
+		return "", fmt.Errorf("failed to get deployment %s/%s: %w", clusterRepoNamespace, clusterRepoDeployment, err)
 	}
 
-	// ensure the harvester-cluster-repo deployment has only one container
-	containerItem := deployContent.Spec.Template.Spec.Containers[0]
-	if strings.HasPrefix(containerItem.Image, "rancher/harvester-cluster-repo") {
-		return containerItem.Image
+	// the harvester-cluster-repo deployment has only one container
+	containers := deploy.Spec.Template.Spec.Containers
+	if len(containers) == 0 || containers[0].Image == "" {
+		return "", fmt.Errorf("deployment %s/%s has no container image", clusterRepoNamespace, clusterRepoDeployment)
 	}
-	logrus.Errorf("Failed to get the harvester-cluster-repo Image: %v", containerItem.Image)
-	return ""
+	return containers[0].Image, nil
+}
+
+// recordCreateError records err in the Reconciling condition, so that a
+// downloader whose deployment cannot be created shows why. Failing to look up
+// the deployment is not recorded: it may already be serving the image, and
+// the downloader must stay Ready.
+func (h *vmImageDownloaderHandler) recordCreateError(downloader *harvesterv1.VirtualMachineImageDownloader, err error) {
+	downloaderCpy := reconcileErrorStatus(downloader, err)
+	if downloaderCpy == nil {
+		return
+	}
+	if _, updateErr := h.vmImageDownloaders.UpdateStatus(downloaderCpy); updateErr != nil {
+		logrus.WithError(updateErr).Errorf("Failed to update the status of VM image downloader %s/%s", downloader.Namespace, downloader.Name)
+	}
+}
+
+// reconcileErrorStatus returns a copy of downloader whose Reconciling
+// condition reports err, or nil if the condition already reports it. The
+// condition is left alone when it already holds the message, so that
+// retrying the same error does not update the status every time.
+func reconcileErrorStatus(downloader *harvesterv1.VirtualMachineImageDownloader, err error) *harvesterv1.VirtualMachineImageDownloader {
+	msg := err.Error()
+	for _, cond := range downloader.Status.Conditions {
+		if cond.Type == harvesterv1.DownloaderCondsReconciling && cond.Status == corev1.ConditionFalse && cond.Message == msg {
+			return nil
+		}
+	}
+
+	downloaderCpy := downloader.DeepCopy()
+	downloaderCpy.Status.Conditions = updateConds(downloaderCpy.Status.Conditions, harvesterv1.VirtualMachineImageDownloaderCondition{
+		Type:               harvesterv1.DownloaderCondsReconciling,
+		Status:             corev1.ConditionFalse,
+		LastTransitionTime: metav1.Now(),
+		Reason:             "VM Image Downloader Failed",
+		Message:            msg,
+	})
+	downloaderCpy.Status.Status = harvesterv1.ImageDownloaderStatusProgressing
+	return downloaderCpy
+}
+
+// clearCreateError removes the Reconciling condition left by a failed
+// creation. A create request can fail here but still succeed on the API
+// server, so the deployment may be ready without having been waited for.
+func clearCreateError(conds []harvesterv1.VirtualMachineImageDownloaderCondition) []harvesterv1.VirtualMachineImageDownloaderCondition {
+	return slices.DeleteFunc(conds, func(cond harvesterv1.VirtualMachineImageDownloaderCondition) bool {
+		return cond.Type == harvesterv1.DownloaderCondsReconciling && cond.Status == corev1.ConditionFalse
+	})
 }
 
 func (h *vmImageDownloaderHandler) ReconcileDeploymentOwners(_ string, _ string, obj runtime.Object) ([]relatedresource.Key, error) {
@@ -361,8 +434,7 @@ func (h *vmImageDownloaderHandler) ReconcileDeploymentOwners(_ string, _ string,
 	return nil, nil
 }
 
-func (h *vmImageDownloaderHandler) genInitContainer(mode *corev1.PersistentVolumeMode, vmImageName string) corev1.Container {
-	virtImageStr := h.getVirtHandlerImage()
+func (h *vmImageDownloaderHandler) genInitContainer(mode *corev1.PersistentVolumeMode, vmImageName, virtImageStr string) corev1.Container {
 	initContainer := corev1.Container{
 		Name:            "image-coverter",
 		Image:           virtImageStr,
