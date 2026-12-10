@@ -10,13 +10,13 @@ dependencies:
   version: 0.4.2
 - name: harvester-network-controller
   repository: https://charts.harvesterhci.io
-  version: 1.10.0-rc4
+  version: 1.10.0-rc5
 - name: harvester-networkfs-manager
   repository: https://charts.harvesterhci.io
-  version: 1.10.0-rc4
+  version: 1.10.0-rc5
 - name: harvester-node-disk-manager
   repository: https://charts.harvesterhci.io
-  version: 1.10.0-rc4
+  version: 1.10.0-rc5
 - name: csi-snapshotter
   repository: file://dependency_charts/csi-snapshotter
   version: 0.3.1
@@ -28,12 +28,12 @@ dependencies:
   version: 0.11.0
 - name: harvester-load-balancer
   repository: https://charts.harvesterhci.io
-  version: 1.10.0-rc4
+  version: 1.10.0-rc5
 - name: whereabouts
   repository: file://dependency_charts/whereabouts
   version: 0.1.1
 - name: harvester-node-manager
   repository: https://charts.harvesterhci.io
-  version: 1.10.0-rc4
-digest: sha256:34d11230b3ca714027b44359db37120f3d3f49d13e782f913ede3659f5bdf4cb
-generated: "2026-11-27T14:13:50.746750083Z"
+  version: 1.10.0-rc5
+digest: sha256:2e1a08e81dae83253d92864542a1fc43e8a1aa00784f67d7f58b0e0cf59b800b
+generated: "2026-12-10T11:56:42.071340958Z"
