@@ -16,19 +16,8 @@ jobs:
   collect-pr-data:
     runs-on: ubuntu-latest
     if: github.event.pull_request.merged == true
-    permissions:
-      pull-requests: read
-      actions: write
+    permissions: {}
     steps:
-      - name: Save PR data to artifact
+      - name: Signal that an upgrade-related pull request was merged
         run: |
-          {
-            echo "HTML_URL=${{ github.event.pull_request.html_url }}"
-            echo "PR_NUMBER=${{ github.event.pull_request.number }}"
-          } > pr-data.env
-
-      - name: Upload PR data artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: upgrade-pr-data
-          path: pr-data.env
+          echo "The workflow_run consumer will verify the merged pull request through the GitHub API."
