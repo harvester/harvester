@@ -197,6 +197,32 @@ jobs:
         working-directory: ./ci/terraform
         run: |
           ./test_terraform_vm.sh ${{ steps.dev.outputs.DEV_HOME }}/config.yaml
+      # the next run removes the environment, keep what is needed to debug
+      - name: Collect support bundle and logs
+        if: ${{ failure() && steps.dev.outputs.DEV_HOME != '' }}
+        continue-on-error: true
+        working-directory: ${{ steps.dev.outputs.DEV_HOME }}
+        env:
+          LOGS_DIR: ${{ runner.temp }}/harvester-dev-logs
+        run: |
+          task op:debug-support-bundle -- "$LOGS_DIR"
+          # a tarball keeps file names upload-artifact rejects, such as
+          # virsh screenshot names with colons
+          tar -C "$(dirname "$LOGS_DIR")" -czf "$LOGS_DIR.tar.gz" "$(basename "$LOGS_DIR")"
+          {
+            echo "### Environment at failure"
+            echo '```'
+            cat "$LOGS_DIR/SUMMARY.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload logs
+        if: ${{ failure() && steps.dev.outputs.DEV_HOME != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: harvester-dev-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/harvester-dev-logs.tar.gz
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Clean up harvester-dev cluster
         working-directory: ${{ steps.dev.outputs.DEV_HOME }}
         if: ${{ env.KEEP_ENV_WHEN_FAILURE != 'true' }}

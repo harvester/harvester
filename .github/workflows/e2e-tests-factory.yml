@@ -286,7 +286,7 @@ jobs:
           run_tests "${{ env.test_results_dir }}/extra-$n" -f "$f" || rc=$?
         done
         exit $rc
-    
+
     - name: Upload test results
       if: always()
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -294,3 +294,31 @@ jobs:
         name: test_results_${{ github.run_number }}-${{ github.run_attempt }}
         path: ${{ env.test_results_dir }}
         if-no-files-found: warn
+
+    # the next run replaces the cluster, keep what is needed to debug
+    - name: Collect support bundle and logs
+      if: failure()
+      continue-on-error: true
+      env:
+        LOGS_DIR: ${{ runner.temp }}/harvester-dev-logs
+      run: |
+        cd "$HOME/harvester-dev"
+        task op:debug-support-bundle -- "$LOGS_DIR"
+        # a tarball keeps file names upload-artifact rejects, such as
+        # virsh screenshot names with colons
+        tar -C "$(dirname "$LOGS_DIR")" -czf "$LOGS_DIR.tar.gz" "$(basename "$LOGS_DIR")"
+        {
+          echo "### Environment at failure"
+          echo '```'
+          cat "$LOGS_DIR/SUMMARY.txt"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload logs
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: harvester-dev-logs-${{ github.run_number }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/harvester-dev-logs.tar.gz
+        if-no-files-found: ignore
+        retention-days: 7
