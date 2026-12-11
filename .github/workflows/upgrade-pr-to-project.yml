@@ -13,29 +13,69 @@ env:
 jobs:
   add-to-project:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
-    permissions:
-      actions: read
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' }}
+    permissions: {}
     steps:
-      - name: Download PR data artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: upgrade-pr-data
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ secrets.CUSTOM_GITHUB_TOKEN }}
-
-      - name: Load PR data
-        run: |
-          cat pr-data.env >> $GITHUB_ENV
-
       - name: Add merged PR to project
         id: add-project
         env:
           GH_TOKEN: ${{ secrets.CUSTOM_GITHUB_TOKEN }}
+          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
-          item_id=$(gh project item-add "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --url "$HTML_URL" --format json | jq -r '.id')
+          set -euo pipefail
+
+          if [[ -z "$HEAD_REPOSITORY" || -z "$HEAD_BRANCH" ]]; then
+            echo "workflow_run is missing pull request lookup metadata; skipping project update"
+            exit 0
+          fi
+
+          head_owner="${HEAD_REPOSITORY%%/*}"
+          matches=$(gh api --paginate --slurp --method GET \
+            "repos/${GITHUB_REPOSITORY}/pulls" \
+            -f state=all -f per_page=100 -f "head=${head_owner}:${HEAD_BRANCH}" |
+            jq -r --arg repo "$HEAD_REPOSITORY" --arg branch "$HEAD_BRANCH" \
+              '.[][] | select(.head.repo.full_name == $repo and .head.ref == $branch) | .number')
+
+          if [[ -z "$matches" ]]; then
+            echo "No pull request matches the completed workflow run; skipping project update"
+            exit 0
+          fi
+          if [[ "$matches" == *$'\n'* ]]; then
+            echo "Multiple pull requests match the completed workflow run; cannot safely select one" >&2
+            exit 1
+          fi
+          PR_NUMBER="$matches"
+
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "Could not determine a valid pull request number" >&2
+            exit 1
+          fi
+
+          pr_data=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          merged_at=$(jq -r '.merged_at // ""' <<< "$pr_data")
+          base_ref=$(jq -r '.base.ref // ""' <<< "$pr_data")
+
+          if [[ -z "$merged_at" || "$base_ref" != "master" ]]; then
+            echo "Pull request is not merged into master; skipping project update"
+            exit 0
+          fi
+
+          has_upgrade_files=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" |
+            jq -r 'flatten | any(.[]; .filename | test("^(package/upgrade/|pkg/controller/master/upgrade/|pkg/controller/master/upgradelog/|pkg/webhook/resources/upgrade/|pkg/webhook/resources/upgradelog/)"))')
+          if [[ "$has_upgrade_files" != "true" ]]; then
+            echo "Pull request does not modify upgrade-related files; skipping project update"
+            exit 0
+          fi
+
+          pr_url="https://github.com/${GITHUB_REPOSITORY}/pull/${PR_NUMBER}"
+          item_id=$(gh project item-add "$PROJECT_NUMBER" --owner "$PROJECT_OWNER" --url "$pr_url" --format json | jq -r '.id')
+          if [[ -z "$item_id" || "$item_id" == "null" ]]; then
+            echo "Failed to get project item ID for ${pr_url}" >&2
+            exit 1
+          fi
           sleep 5 # newly added items default to DONE; wait before overriding to avoid race
-          echo "itemId=$item_id" >> $GITHUB_OUTPUT
+          echo "itemId=$item_id" >> "$GITHUB_OUTPUT"
 
       - name: Set project status to Todo
         if: steps.add-project.outputs.itemId != ''
