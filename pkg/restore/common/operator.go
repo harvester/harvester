@@ -116,6 +116,7 @@ type VMRestoreOperator interface {
 	// Secret backup operations
 	RestoreSecrets(vmr *harvesterv1.VirtualMachineRestore, vmb *harvesterv1.VirtualMachineBackup, vm *kubevirtv1.VirtualMachine) error
 	BuildSecretRefName(targetVMName, originalSecretName string) string
+	CheckSecretRefNames(vmr *harvesterv1.VirtualMachineRestore, vmb *harvesterv1.VirtualMachineBackup) error
 	BuildVMOwnerReferences(vm *kubevirtv1.VirtualMachine) []metav1.OwnerReference
 
 	// BuildOwnerReference creates an owner reference pointing at the VMRestore.
@@ -1052,6 +1053,10 @@ func (vmro *vmrestoreOperator) RestoreSecrets(
 	targetName := vmro.GetTargetName(vmr)
 	namespace := vmro.GetNamespace(vmr)
 
+	if err := vmro.CheckSecretRefNames(vmr, vmb); err != nil {
+		return err
+	}
+
 	if !isNewVM {
 		// Restore secrets with original names for existing VM
 		for _, secretBackup := range vmb.Status.SecretBackups {
@@ -1111,9 +1116,31 @@ func (vmro *vmrestoreOperator) buildAndApplySecret(
 	return nil
 }
 
-// BuildSecretRefName generates a new secret name for a restored VM
+// BuildSecretRefName generates a new secret name for a restored VM:
+// <targetVMName>-<originalSecretName>, made safe for KubeVirt to mount as an
+// access credential volume, the strictest use of the restored Secrets. It is
+// used both for the restored Secrets and for the references in the VM spec.
 func (vmro *vmrestoreOperator) BuildSecretRefName(targetVMName, originalSecretName string) string {
-	return vmutil.LimitName(targetVMName+"-"+originalSecretName, vmutil.MaxAccessCredentialSecretNameLength)
+	return vmutil.SafeAccessCredentialSecretName(targetVMName + "-" + originalSecretName)
+}
+
+// CheckSecretRefNames makes sure the Secrets restored into a new VM get
+// distinct names, so that one Secret never overwrites another.
+func (vmro *vmrestoreOperator) CheckSecretRefNames(vmr *harvesterv1.VirtualMachineRestore, vmb *harvesterv1.VirtualMachineBackup) error {
+	if !vmro.IsNewVM(vmr) {
+		return nil
+	}
+
+	targetName := vmro.GetTargetName(vmr)
+	originalNames := make(map[string]string, len(vmb.Status.SecretBackups))
+	for _, secretBackup := range vmb.Status.SecretBackups {
+		newName := vmro.BuildSecretRefName(targetName, secretBackup.Name)
+		if other, ok := originalNames[newName]; ok && other != secretBackup.Name {
+			return fmt.Errorf("secrets %q and %q would both be restored as %q, restore to a VM with a different name", other, secretBackup.Name, newName)
+		}
+		originalNames[newName] = secretBackup.Name
+	}
+	return nil
 }
 
 // BuildVMOwnerReferences returns owner references for a VM

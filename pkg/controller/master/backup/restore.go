@@ -504,6 +504,11 @@ func (h *RestoreHandler) reconcileResources(
 		return nil, false, err
 	}
 
+	// fail before creating the VM or any Secret if restored Secret names collide
+	if err := h.vmro.CheckSecretRefNames(vmr, vmb); err != nil {
+		return nil, false, err
+	}
+
 	// reconcile VM
 	vm, err := h.reconcileVM(vmr, vmb)
 	if err != nil {

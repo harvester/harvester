@@ -42,21 +42,48 @@ func TestValidateAccessCredentialSecretName(t *testing.T) {
 	assert.NotEmpty(t, errs)
 }
 
-func TestLimitName(t *testing.T) {
-	assert.Equal(t, "short", LimitName("short", 51))
-	assert.Equal(t, strings.Repeat("a", 51), LimitName(strings.Repeat("a", 51), 51))
+func TestSafeAccessCredentialSecretName(t *testing.T) {
+	assertValid := func(t *testing.T, name string) {
+		t.Helper()
+		_, errs := ValidateAccessCredentialSecretName(name)
+		assert.Empty(t, errs, name)
+	}
 
-	long := strings.Repeat("a", 60)
-	limited := LimitName(long, 51)
-	assert.Len(t, limited, 51)
-	assert.Equal(t, limited, LimitName(long, 51), "must be deterministic")
-	assert.NotEqual(t, limited, LimitName(long+"b", 51), "different names must stay distinct")
+	t.Run("valid names are unchanged", func(t *testing.T) {
+		assert.Equal(t, "vm-cred", SafeAccessCredentialSecretName("vm-cred"))
+		maxName := strings.Repeat("a", MaxAccessCredentialSecretNameLength)
+		assert.Equal(t, maxName, SafeAccessCredentialSecretName(maxName))
+	})
 
-	// Truncation that ends on a separator must not leave it before the hash.
-	withSeparator := strings.Repeat("a", 44) + "-.bbbbbbbbbb"
-	limited = LimitName(withSeparator, 51)
-	assert.LessOrEqual(t, len(limited), 51)
-	assert.True(t, strings.HasPrefix(limited, strings.Repeat("a", 44)+"-"))
-	assert.NotContains(t, limited, "--")
-	assert.NotContains(t, limited, ".")
+	t.Run("long names are shortened", func(t *testing.T) {
+		long := strings.Repeat("a", 60)
+		name := SafeAccessCredentialSecretName(long)
+		assert.LessOrEqual(t, len(name), MaxAccessCredentialSecretNameLength)
+		assertValid(t, name)
+		assert.Equal(t, name, SafeAccessCredentialSecretName(long), "must be deterministic")
+		assert.NotEqual(t, name, SafeAccessCredentialSecretName(long+"b"))
+	})
+
+	t.Run("dots are replaced", func(t *testing.T) {
+		name := SafeAccessCredentialSecretName("copy.example-cred")
+		assert.True(t, strings.HasPrefix(name, "copy-example-cred-"), name)
+		assertValid(t, name)
+		assert.NotEqual(t, "copy-example-cred", name, "must not collide with the name without dots")
+		assert.NotEqual(t, name, SafeAccessCredentialSecretName("copy-example.cred"))
+	})
+
+	t.Run("no separator left before the hash", func(t *testing.T) {
+		name := SafeAccessCredentialSecretName(strings.Repeat("a", 39) + "-.bbbbbbbbbbbbbbbbbbbb")
+		assert.True(t, strings.HasPrefix(name, strings.Repeat("a", 39)+"-"), name)
+		assert.NotContains(t, name, "--")
+		assertValid(t, name)
+	})
+
+	t.Run("shortened name doesn't collide with a short name ending in its old 5-character hash", func(t *testing.T) {
+		// From review: with a 5-character hash, these two produced the same name.
+		target := strings.Repeat("a", 45)
+		assert.NotEqual(t,
+			SafeAccessCredentialSecretName(target+"-cred-787"),
+			SafeAccessCredentialSecretName(target+"-15464"))
+	})
 }

@@ -37,13 +37,23 @@ func ValidateAccessCredentialSecretName(secretName string) (string, []string) {
 	return volumeName, validation.IsDNS1123Label(volumeName)
 }
 
-// LimitName returns name unchanged if it is at most maxLength characters long.
-func LimitName(name string, maxLength int) string {
-	if len(name) <= maxLength {
+// accessCredentialSecretNameHashLength is the length of the hash appended to
+// names that SafeAccessCredentialSecretName has to change.
+const accessCredentialSecretNameHashLength = 10
+
+// SafeAccessCredentialSecretName returns a Secret name that KubeVirt can mount
+// as an access credential volume.
+func SafeAccessCredentialSecretName(name string) string {
+	if _, errs := ValidateAccessCredentialSecretName(name); len(errs) == 0 {
 		return name
 	}
 
 	digest := sha256.Sum256([]byte(name))
-	prefix := strings.TrimRight(name[:maxLength-6], "-.")
-	return prefix + "-" + hex.EncodeToString(digest[:])[:5]
+	hash := hex.EncodeToString(digest[:])[:accessCredentialSecretNameHashLength]
+
+	prefix := strings.ReplaceAll(name, ".", "-")
+	if maxPrefixLength := MaxAccessCredentialSecretNameLength - len(hash) - 1; len(prefix) > maxPrefixLength {
+		prefix = prefix[:maxPrefixLength]
+	}
+	return strings.TrimRight(prefix, "-") + "-" + hash
 }
