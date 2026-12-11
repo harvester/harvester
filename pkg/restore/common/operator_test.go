@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -24,6 +25,7 @@ import (
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
+	vmutil "github.com/harvester/harvester/pkg/util/virtualmachine"
 )
 
 type startCase struct {
@@ -64,6 +66,61 @@ func TestBuildSecretRefNameUsesSafeName(t *testing.T) {
 	second := vmro.BuildSecretRefName(longName, "source-b")
 	require.LessOrEqual(t, len(first), 63)
 	require.NotEqual(t, first, second)
+}
+
+func TestBuildSecretRefNameFitsAccessCredentialVolumeName(t *testing.T) {
+	vmro := NewVMRestoreOperatorBuilder().Build()
+	target := "ci-rke2-3master-3worker-worker-zone1-jl8t5-7d476-restore"
+	source := "ci-rke2-3master-3worker-worker-zone1-jl8t5-7d476-tdldj"
+
+	name := vmro.BuildSecretRefName(target, source)
+	require.LessOrEqual(t, len(name), vmutil.MaxAccessCredentialSecretNameLength)
+	_, errs := vmutil.ValidateAccessCredentialSecretName(name)
+	require.Empty(t, errs)
+	require.Equal(t, name, vmro.BuildSecretRefName(target, source))
+}
+
+func TestBuildSecretRefNameDottedTarget(t *testing.T) {
+	vmro := NewVMRestoreOperatorBuilder().Build()
+
+	name := vmro.BuildSecretRefName("copy.example", "cred")
+	_, errs := vmutil.ValidateAccessCredentialSecretName(name)
+	require.Empty(t, errs, name)
+	require.Equal(t, name, vmro.BuildSecretRefName("copy.example", "cred"))
+}
+
+func TestCheckSecretRefNames(t *testing.T) {
+	vmro := NewVMRestoreOperatorBuilder().Build()
+	restore := func(newVM bool, target string) *harvesterv1.VirtualMachineRestore {
+		return &harvesterv1.VirtualMachineRestore{
+			Spec: harvesterv1.VirtualMachineRestoreSpec{
+				NewVM:  newVM,
+				Target: corev1.TypedLocalObjectReference{Name: target},
+			},
+		}
+	}
+	backup := func(secretNames ...string) *harvesterv1.VirtualMachineBackup {
+		vmb := &harvesterv1.VirtualMachineBackup{}
+		for _, name := range secretNames {
+			vmb.Status.SecretBackups = append(vmb.Status.SecretBackups, harvesterv1.SecretBackup{Name: name})
+		}
+		return vmb
+	}
+
+	require.NoError(t, vmro.CheckSecretRefNames(restore(true, "target"), backup("cred-a", "cred-b")))
+	require.NoError(t, vmro.CheckSecretRefNames(restore(true, "target"), backup()))
+
+	// Simulate a collision: find a short name equal to the generated name of a long one.
+	long := strings.Repeat("c", 60)
+	collidingTarget := strings.Repeat("a", 5)
+	generated := vmro.BuildSecretRefName(collidingTarget, long)
+	colliding := strings.TrimPrefix(generated, collidingTarget+"-")
+	require.Equal(t, generated, vmro.BuildSecretRefName(collidingTarget, colliding))
+	err := vmro.CheckSecretRefNames(restore(true, collidingTarget), backup(long, colliding))
+	require.ErrorContains(t, err, "would both be restored as")
+
+	// Restoring over the existing VM keeps the original names, so no check.
+	require.NoError(t, vmro.CheckSecretRefNames(restore(false, collidingTarget), backup(long, colliding)))
 }
 
 func TestStartVM(t *testing.T) {
