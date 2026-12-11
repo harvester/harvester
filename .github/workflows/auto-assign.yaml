@@ -43,6 +43,11 @@ jobs:
           fi
           PR_NUMBER="$matches"
 
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "Could not determine a valid pull request number" >&2
+            exit 1
+          fi
+
           pr_data=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
           pr_state=$(jq -r '.state // ""' <<< "$pr_data")
           pr_author=$(jq -r '.user.login // ""' <<< "$pr_data")

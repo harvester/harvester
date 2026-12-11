@@ -22,10 +22,11 @@ jobs:
           GH_TOKEN: ${{ secrets.CUSTOM_GITHUB_TOKEN }}
           HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
 
-          if [[ -z "$HEAD_REPOSITORY" || -z "$HEAD_BRANCH" ]]; then
+          if [[ -z "$HEAD_REPOSITORY" || -z "$HEAD_BRANCH" || -z "$HEAD_SHA" ]]; then
             echo "workflow_run is missing pull request lookup metadata; skipping project update"
             exit 0
           fi
@@ -34,8 +35,8 @@ jobs:
           matches=$(gh api --paginate --slurp --method GET \
             "repos/${GITHUB_REPOSITORY}/pulls" \
             -f state=all -f per_page=100 -f "head=${head_owner}:${HEAD_BRANCH}" |
-            jq -r --arg repo "$HEAD_REPOSITORY" --arg branch "$HEAD_BRANCH" \
-              '.[][] | select(.head.repo.full_name == $repo and .head.ref == $branch) | .number')
+            jq -r --arg repo "$HEAD_REPOSITORY" --arg branch "$HEAD_BRANCH" --arg sha "$HEAD_SHA" \
+              '.[][] | select(.head.repo.full_name == $repo and .head.ref == $branch and .head.sha == $sha) | .number')
 
           if [[ -z "$matches" ]]; then
             echo "No pull request matches the completed workflow run; skipping project update"
