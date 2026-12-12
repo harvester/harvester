@@ -292,6 +292,10 @@ jobs:
         parent: false
         destination: releases.rancher.com/harvester/${{ inputs.iso_folder }}
         predefinedAcl: publicRead
+        # The ISO, kernel, initrd and rootfs artifacts are already compressed. gzip content encoding (the action's
+        # default) only saves ~0.2% and makes GCS drop Content-Length and Range support, which breaks
+        # image size detection and resumable downloads of the ISO (harvester/harvester#12625).
+        gzip: false
         headers: |-
           cache-control: public,no-cache,proxy-revalidate
 
