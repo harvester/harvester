@@ -85,10 +85,25 @@ func TestS3Preparation(t *testing.T) {
 	krepo, err := kopiautil.S3Repository(target)
 	require.NoError(t, err)
 	require.NoError(t, runCommand(ctx, kopiaCommand(krepo, "connect", dir, env)))
+	configFlag := "--config-file=" + filepath.Join(dir, "kopia.config")
+	checkCompression := func() {
+		out := cliOutput(t, ctx, env, "kopia", configFlag, "policy", "show", "--global", "--json")
+		var policy struct {
+			Compression struct {
+				CompressorName string `json:"compressorName"`
+			} `json:"compression"`
+		}
+		require.NoError(t, json.Unmarshal(out, &policy))
+		require.Equal(t, "zstd", policy.Compression.CompressorName)
+	}
+	checkCompression()
+	// Simulate backup data written before Harvester configured compression.
+	cliOutput(t, ctx, env, "kopia", configFlag, "policy", "set", "--global", "--compression=none")
 	ids := kopiaData(t, ctx, dir, env)
 
 	// Reset/reconnect uses the same password; credentials are not re-derived.
 	require.NoError(t, manager.Connect(ctx, target, data))
+	checkCompression()
 	require.Equal(t, configs, readConfigs(t, ctx, store))
 	checkKopiaCache(t, ctx, target, data)
 	verifyData(t, ctx, dir, env, ids)

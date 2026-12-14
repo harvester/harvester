@@ -51,6 +51,19 @@ func repoData() map[string][]byte {
 	}
 }
 
+// requireCompressionPolicy asserts the "set compression" call really asks
+// Kopia for zstd, instead of only checking that the step ran.
+func requireCompressionPolicy(t *testing.T, cmd command) {
+	t.Helper()
+	if cmd.action != "set compression" {
+		return
+	}
+	require.Contains(t, cmd.args, "policy")
+	require.Contains(t, cmd.args, "set")
+	require.Contains(t, cmd.args, "--global")
+	require.Contains(t, cmd.args, "--compression="+kopiaCompression)
+}
+
 func TestInitDecisions(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -58,8 +71,9 @@ func TestInitDecisions(t *testing.T) {
 		calls string
 		fail  bool
 	}{
-		{"existing", []int{0, 0}, "restic/open,kopia/connect", false},
-		{"new", []int{10, 0, 0, 1, 0, 0}, "restic/open,restic/initialize,restic/open,kopia/connect,kopia/create,kopia/connect", false},
+		{"existing", []int{0, 0, 0}, "restic/open,kopia/connect,kopia/set compression", false},
+		{"policy failure", []int{0, 0, 1}, "restic/open,kopia/connect,kopia/set compression", true},
+		{"new", []int{10, 0, 0, 1, 0, 0, 0}, "restic/open,restic/initialize,restic/open,kopia/connect,kopia/create,kopia/connect,kopia/set compression", false},
 		{"wrong password", []int{12}, "restic/open", true},
 		{"locked", []int{11}, "restic/open", true},
 		{"network failure", []int{1}, "restic/open", true},
@@ -69,6 +83,14 @@ func TestInitDecisions(t *testing.T) {
 		{"restic creation failure", []int{10, 1}, "restic/open,restic/initialize", true},
 		{"reopen failure", []int{10, 0, 12}, "restic/open,restic/initialize,restic/open", true},
 		{"kopia creation failure", []int{0, 1, 1}, "restic/open,kopia/connect,kopia/create", true},
+		{
+			"kopia reconnect failure", []int{0, 1, 0, 1},
+			"restic/open,kopia/connect,kopia/create,kopia/connect", true,
+		},
+		{
+			"new kopia policy failure", []int{0, 1, 0, 0, 1},
+			"restic/open,kopia/connect,kopia/create,kopia/connect,kopia/set compression", true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &fakeStore{}
@@ -76,6 +98,7 @@ func TestInitDecisions(t *testing.T) {
 			manager := Manager{store: func(*settings.BackupTarget, map[string][]byte) (objectStore, error) { return store, nil }}
 			manager.run = func(_ context.Context, cmd command) error {
 				calls = append(calls, cmd.engine+"/"+cmd.action)
+				requireCompressionPolicy(t, cmd)
 				require.NotEmpty(t, tc.codes)
 				code := tc.codes[0]
 				tc.codes = tc.codes[1:]
@@ -86,6 +109,9 @@ func TestInitDecisions(t *testing.T) {
 			}
 			err := manager.Init(context.Background(), repoTarget(), repoData())
 			require.Equal(t, tc.fail, err != nil, "%v", err)
+			if strings.HasSuffix(tc.name, "policy failure") {
+				require.ErrorContains(t, err, "setting Kopia compression")
+			}
 			require.Equal(t, tc.calls, strings.Join(calls, ","))
 		})
 	}
@@ -98,7 +124,8 @@ func TestConnectNeverInitializes(t *testing.T) {
 		calls string
 		fail  bool
 	}{
-		{"existing", []int{0, 0}, "restic/open,kopia/connect", false},
+		{"existing", []int{0, 0, 0}, "restic/open,kopia/connect,kopia/set compression", false},
+		{"policy failure", []int{0, 0, 1}, "restic/open,kopia/connect,kopia/set compression", true},
 		{"missing Restic", []int{10}, "restic/open", true},
 		{"missing Kopia", []int{0, 1}, "restic/open,kopia/connect", true},
 		{"wrong password", []int{12}, "restic/open", true},
@@ -114,6 +141,7 @@ func TestConnectNeverInitializes(t *testing.T) {
 				calls = append(calls, cmd.engine+"/"+cmd.action)
 				require.NotContains(t, cmd.args, "init")
 				require.NotContains(t, cmd.args, "create")
+				requireCompressionPolicy(t, cmd)
 				require.NotEmpty(t, tc.codes)
 				code := tc.codes[0]
 				tc.codes = tc.codes[1:]
@@ -124,6 +152,9 @@ func TestConnectNeverInitializes(t *testing.T) {
 			}
 			err := manager.Connect(context.Background(), repoTarget(), repoData())
 			require.Equal(t, tc.fail, err != nil, "%v", err)
+			if tc.name == "policy failure" {
+				require.ErrorContains(t, err, "setting Kopia compression")
+			}
 			require.Equal(t, tc.calls, strings.Join(calls, ","))
 		})
 	}
@@ -213,7 +244,7 @@ func TestManagerSerializesCancellation(t *testing.T) {
 	require.NoError(t, <-next)
 	require.ErrorIs(t, manager.Init(ctx, repoTarget(), repoData()), context.Canceled)
 	require.ErrorIs(t, manager.Connect(ctx, repoTarget(), repoData()), context.Canceled)
-	require.Equal(t, 3, calls)
+	require.Equal(t, 4, calls)
 }
 
 func TestProcessCancellationAndPrivacy(t *testing.T) {
