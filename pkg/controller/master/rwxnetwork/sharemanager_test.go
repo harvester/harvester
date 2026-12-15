@@ -434,7 +434,8 @@ status:
 	svc := env.service(t, volume.Name)
 	require.NotNil(t, svc)
 	assert.Equal(t, "192.168.100.224", svc.Spec.LoadBalancerIP)
-	assert.Equal(t, "cluster-vl-br.1", svc.Annotations[kubeVIPServiceInterfaceAnnotation])
+	// VLAN 1 is native on the bridge, so the HostNetworkConfig address and the VIP live on cluster-vl-br.
+	assert.Equal(t, "cluster-vl-br", svc.Annotations[kubeVIPServiceInterfaceAnnotation])
 	eps := env.endpointSlice(t, volume.Name)
 	require.NotNil(t, eps)
 	assert.Equal(t, []string{address}, endpointAddrs(eps))

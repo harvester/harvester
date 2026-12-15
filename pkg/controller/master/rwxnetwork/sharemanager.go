@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	networkv1 "github.com/harvester/harvester-network-controller/pkg/apis/network.harvesterhci.io/v1beta1"
-	networkutils "github.com/harvester/harvester-network-controller/pkg/utils"
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	lhv1beta2 "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 	lhtypes "github.com/longhorn/longhorn-manager/types"
@@ -463,7 +462,7 @@ func (h *ShareManagerVIPHandler) hostNetworkInterface(rwxConfig *settings.RWXNet
 	if hnc.Spec.ClusterNetwork != network.ClusterNetwork || hnc.Spec.VlanID != network.Vlan || !hostNetworkConfigReady(hnc) {
 		return "", nil
 	}
-	return networkutils.GetClusterNetworkVlanDevice(network.ClusterNetwork, network.Vlan), nil
+	return ClusterNetworkHostDevice(network.ClusterNetwork, network.Vlan), nil
 }
 
 // rwxSourceNetwork returns the network carrying RWX traffic, which is the storage
