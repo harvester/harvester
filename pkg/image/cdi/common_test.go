@@ -164,7 +164,9 @@ func TestInitializeDownloadImageSize(t *testing.T) {
 					return
 				}
 				// GCS streams the decoded object even when the probe sends Range.
-				_, _ = w.Write(tc.image)
+				if _, err := w.Write(tc.image); err != nil {
+					t.Errorf("write image: %v", err)
+				}
 			}))
 			defer srv.Close()
 
@@ -196,7 +198,10 @@ func TestInitializeDownloadImageSize(t *testing.T) {
 func TestReadImageHeaderLimitsResponseWhenRangeIgnored(t *testing.T) {
 	const limit = 34 * 1024
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(make([]byte, limit+1))
+		// The probe stops reading at limit, so a write error is expected here.
+		if _, err := w.Write(make([]byte, limit+1)); err != nil {
+			t.Logf("client closed after bounded read: %v", err)
+		}
 	}))
 	defer srv.Close()
 
