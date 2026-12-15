@@ -178,24 +178,14 @@ func (b *Backend) isDataVolumeCreated(vmImg *harvesterv1.VirtualMachineImage) (b
 }
 
 func (b *Backend) initializeDownload(vmImg *harvesterv1.VirtualMachineImage) (*harvesterv1.VirtualMachineImage, error) {
-	virtualSize, err := fetchImageVirtualSize(b.ctx, &b.httpClient, b.vmio.GetURL(vmImg))
+	artifactSize, virtualSize, err := resolveDownloadSizes(b.ctx, &b.httpClient, b.vmio.GetURL(vmImg))
 	if err != nil {
-		return vmImg, fmt.Errorf("failed to fetch image virtual size: %v", err)
-	}
-
-	size, err := fetchImageSize(b.ctx, &b.httpClient, b.vmio.GetURL(vmImg))
-	if err != nil {
-		return vmImg, fmt.Errorf("failed to fetch image size: %v", err)
-	}
-
-	// means the image is not qcow format
-	if virtualSize == 0 {
-		virtualSize = size
+		return vmImg, err
 	}
 
 	if vmImg.Status.Size == 0 && vmImg.Status.VirtualSize == 0 {
-		logrus.Infof("Update VM Image size (%v) and virtual size (%v) before we create the DataVolume", size, virtualSize)
-		updatedVMImg, err := b.vmio.UpdateVirtualSizeAndSize(vmImg, virtualSize, size)
+		logrus.Infof("Update VM Image size (%v) and virtual size (%v) before we create the DataVolume", artifactSize, virtualSize)
+		updatedVMImg, err := b.vmio.UpdateVirtualSizeAndSize(vmImg, virtualSize, artifactSize)
 		if err != nil {
 			return vmImg, fmt.Errorf("failed to update VM Image size and virtual size: %v", err)
 		}
