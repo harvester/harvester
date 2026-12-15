@@ -247,6 +247,14 @@ jobs:
         echo "Patching Harvester images to use repo $repo with tag ${{ inputs.build_version}}-${{ env.arch }}"
         task op:harvester-patch-images -- $repo ${{inputs.build_version }}-${{ env.arch }}
 
+    - name: Create temporary S3 backup target
+      id: backup_target
+      timeout-minutes: 6
+      env:
+        S3_LOG_DIR: ${{ env.test_results_dir }}
+      run: |
+        task --dir "$HOME/harvester-dev" s3-up
+
     - name: Run tests
       env:
         TESTS_REPO: ${{ inputs.harvester_tests_repo }}
@@ -261,7 +269,11 @@ jobs:
         git -C qa-tests log -1 --oneline
         cd qa-tests/harvester_robot_tests/
 
-        cat > .env <<EOF
+        umask 077
+        # Older tests include the entire build context in their Docker image.
+        test_env=$(mktemp "$RUNNER_TEMP/harvester-e2e-env.XXXXXX")
+        trap 'rm -f "$test_env"' EXIT
+        cat > "$test_env" <<EOF
         HARVESTER_OPERATION_STRATEGY="crd"
         CDI_STORAGE_BACKEND="$CDI_STORAGE_BACKEND"
         HARVESTER_ENDPOINT="https://$(yq -e '.vip' "$HOME/harvester-dev/config.yaml")"
@@ -270,10 +282,21 @@ jobs:
 
         OPENSUSE_IMAGE_URL="${{ inputs.artifact_server_url }}/images/openSUSE-Leap-15.6.x86_64-NoCloud.qcow2"
         EOF
+        # Guest data checks use a Harvester node as their SSH jump host.
+        node_key=$(yq -e '.admin.private_key_path' "$HOME/harvester-dev/config.yaml")
+        if [[ "$node_key" != /* ]]; then
+          node_key="$HOME/harvester-dev/$node_key"
+        fi
+        test -s "$node_key"
+        printf 'SSH_PRIVATE_KEY=%q\n' "$(cat -- "$node_key")" >> "$test_env"
+        cat "$E2E_BACKUP_TARGET_ENV" >> "$test_env"
 
         run_tests() {
           local output="$1"; shift
-          ./docker-run.sh --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" -- -p 8 "$@"
+          # SSH reads the key from the environment; Robot must not log its value.
+          ./docker-run.sh --env "$test_env" \
+            --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" \
+            -- -p 8 -v SSH_PRIVATE_KEY:configured "$@"
         }
 
         # Keep going after a failure so every requested run reports results.
@@ -285,6 +308,14 @@ jobs:
           run_tests "${{ env.test_results_dir }}/extra-$n" -f "$f" || rc=$?
         done
         exit $rc
+
+    - name: Remove temporary S3 backup target
+      if: ${{ always() && steps.backup_target.outcome != 'skipped' }}
+      timeout-minutes: 3
+      env:
+        S3_LOG_DIR: ${{ env.test_results_dir }}
+      run: |
+        task --dir "$HOME/harvester-dev" s3-down
 
     - name: Upload test results
       if: always()
