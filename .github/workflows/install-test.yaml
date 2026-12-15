@@ -39,14 +39,14 @@ env:
 jobs:
   main:
     name: Build and deploy
-    # PRs labeled "allow-e2e" always run, including when the label is
+    # PRs labeled "ci/full-tests" always run, including when the label is
     # added after the PR is opened. Otherwise, PRs from renovate[bot] are
     # skipped. Adding any other label does not trigger a run.
     if: >-
       github.event_name != 'pull_request' ||
-      (github.event.action == 'labeled' && github.event.label.name == 'allow-e2e') ||
+      (github.event.action == 'labeled' && github.event.label.name == 'ci/full-tests') ||
       (github.event.action != 'labeled' &&
-        (contains(github.event.pull_request.labels.*.name, 'allow-e2e') ||
+        (contains(github.event.pull_request.labels.*.name, 'ci/full-tests') ||
           github.event.pull_request.user.login != 'renovate[bot]'))
     # Job-level concurrency: runs whose job is skipped (e.g. unrelated
     # "labeled" events) must not cancel an in-progress run.
