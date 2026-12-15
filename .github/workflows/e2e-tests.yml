@@ -94,7 +94,7 @@ jobs:
     #   E2E-Tests-Tags: <tag>, ...         run together with pr-baseline
     #   E2E-Tests-Files: tests/<path>, ... each runs after pr-baseline
     #   E2E-Tests-CDI-Storage: none       disable CDI storage setup (default: lvm)
-    - name: Resolve E2E tests settings
+    - name: Resolve E2E settings
       id: tests_src
       env:
         GH_TOKEN: ${{ github.token }}
