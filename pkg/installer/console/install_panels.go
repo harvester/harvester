@@ -517,9 +517,6 @@ func addDiskPanel(c *Console) error {
 	if err != nil {
 		return err
 	}
-	// The choice is the first and most consequential control on this page;
-	// give its long title a little room before the selector begins.
-	skipLonghornDefaultDiskV.InputPadding = 4
 	skipLonghornDefaultDiskV.PreShow = func() error {
 		if skipLonghornDefaultDiskV.Value == "" {
 			if c.config.Install.SkipLonghornDefaultDisk {

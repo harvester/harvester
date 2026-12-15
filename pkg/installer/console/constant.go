@@ -60,7 +60,7 @@ const (
 	networkTitle                 = "Configure network"
 	diskLabel                    = "Installation disk"
 	dataDiskLabel                = "Data disk"
-	skipLonghornDefaultDiskLabel = "Longhorn default disk"
+	skipLonghornDefaultDiskLabel = "Longhorn disk"
 	persistentSizeLabel          = "Persistent size"
 	askBondModeLabel             = "Bond Mode"
 	askInterfaceLabel            = "Management NIC"
