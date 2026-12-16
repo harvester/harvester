@@ -196,6 +196,33 @@ func TestHybridISOEstimateCoversWholeFile(t *testing.T) {
 	require.GreaterOrEqual(t, virtualSize, int64(len(hybrid)))
 }
 
+func TestResolveDownloadSizesRejectsOversizedQcow2(t *testing.T) {
+	qcow, err := os.ReadFile("testdata/test.qcow2")
+	require.NoError(t, err)
+	binary.BigEndian.PutUint64(qcow[24:32], 1<<63) // does not fit in int64
+
+	for name, withLength := range map[string]bool{"unknown length": false, "known length": true} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead && !withLength {
+					return
+				}
+				http.ServeContent(w, r, "test.qcow2", time.Time{}, bytes.NewReader(qcow))
+			}))
+			defer srv.Close()
+
+			artifactSize, virtualSize, err := resolveDownloadSizes(context.Background(), srv.Client(), srv.URL)
+			if withLength {
+				require.NoError(t, err)
+				require.Equal(t, int64(len(qcow)), artifactSize)
+				require.Equal(t, int64(len(qcow)), virtualSize)
+				return
+			}
+			require.ErrorContains(t, err, "not recognized")
+		})
+	}
+}
+
 func TestReadImageHeaderLimitsResponseWhenRangeIgnored(t *testing.T) {
 	const limit = 34 * 1024
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

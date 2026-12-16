@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"sync"
@@ -215,8 +216,11 @@ func qcow2Size(probe []byte) (int64, bool) {
 	if len(probe) < 32 || string(probe[:4]) != "QFI\xfb" {
 		return 0, false
 	}
-	size := int64(binary.BigEndian.Uint64(probe[24:32])) //nolint:gosec
-	return size, size != 0
+	size := binary.BigEndian.Uint64(probe[24:32])
+	if size == 0 || size > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(size), true //nolint:gosec
 }
 
 // iso9660Size estimates the image size from the primary volume descriptor.
