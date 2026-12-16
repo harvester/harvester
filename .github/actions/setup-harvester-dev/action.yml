@@ -1,0 +1,155 @@
+name: Set up harvester-dev
+description: Clone a fresh harvester-dev and apply the runner's stored configuration
+
+# Each runner deploys with its own network configuration (subnets, bridge
+# names, IPs, MACs, libvirt URI, ...), so the configuration is kept on the
+# runner host, outside the workspace, in one directory per runner user:
+#
+#   <config-dir>/
+#   ├── config.yaml           a complete harvester-dev config.yaml
+#   └── state/keys/id_rsa*    SSH key pair
+#
+# The directory content is copied into the root of the clone as-is.
+#
+# config-dir is, in order: the config-dir input, else
+# /etc/harvester-dev/ci-configs/<user> if it has a config.yaml (written by
+# hand), else $HOME/.config/harvester-dev/ci-config. If the chosen directory
+# has no config.yaml, harvester-dev's `task generate-config` creates
+# it once, with free subnets, VNC ports, MACs and a new key pair; later runs
+# reuse it. The generator records what each runner claimed as reservations
+# in a directory shared by all runner users, which needs a one-time setup
+# per host:
+#
+#   sudo install -d -m 1777 /var/lib/harvester-dev
+#
+# The SSH public key is baked into installed nodes, and therefore into golden
+# images, and the golden restore requires the node IPs and MACs it was
+# created with. Keep the key pair and config.yaml stable and do not
+# regenerate MACs, or golden images stop working.
+
+inputs:
+  config-dir:
+    description: Runner configuration directory, generated if it has no config.yaml; see the comment above for the default
+    default: ''
+  dev-home:
+    description: Where to clone harvester-dev; defaults to $HOME/harvester-dev
+    default: ''
+
+outputs:
+  DEV_HOME:
+    description: Path of the harvester-dev clone
+    value: ${{ steps.setup.outputs.DEV_HOME }}
+
+runs:
+  using: composite
+  steps:
+    - name: Clean up and clone harvester-dev
+      id: setup
+      shell: bash
+      env:
+        CONFIG_DIR: ${{ inputs.config-dir }}
+        DEV_DIR: ${{ inputs.dev-home }}
+      run: |
+        set -euo pipefail
+        user=$(id -un)
+        if [ -n "$CONFIG_DIR" ]; then
+          config_dir="$CONFIG_DIR"
+        elif [ -f "/etc/harvester-dev/ci-configs/$user/config.yaml" ]; then
+          config_dir="/etc/harvester-dev/ci-configs/$user"
+        else
+          config_dir="$HOME/.config/harvester-dev/ci-config"
+        fi
+        # absolute: the generator runs from the harvester-dev checkout
+        config_dir=$(realpath -m "$config_dir")
+        dev_dir="${DEV_DIR:-$HOME/harvester-dev}"
+        echo "Runner configuration: $config_dir"
+        # task, yq and terraform are installed below into ~/bin
+        export PATH="$HOME/bin:$PATH"
+
+        # tear down the previous deployment
+        if [ -d "$dev_dir" ]; then
+          (cd "$dev_dir" && task clean -- --force) \
+            || echo "::warning::task clean failed, removing the directory anyway"
+          rm -rf "$dev_dir"
+        fi
+        git clone https://github.com/harvester/harvester-dev.git "$dev_dir"
+        git -C "$dev_dir" log -1 --oneline
+
+        # install the tools into ~/bin once, later runs reuse them (remove
+        # a binary from ~/bin to pick up a newer pinned version)
+        for tool in task yq terraform; do
+          if [ -x "$HOME/bin/$tool" ]; then
+            echo "$tool is already in ~/bin, skipping the install"
+          else
+            "$dev_dir/scripts/install-$tool.sh" --force
+          fi
+        done
+        echo "$HOME/bin" >> "$GITHUB_PATH"
+
+        # the artifacts server bind-mounts the removed directory, stop a
+        # stale container (the stored config keeps the same prefix)
+        if [ -f "$config_dir/config.yaml" ]; then
+          prefix=$(yq -e '.provider.domain_prefix' "$config_dir/config.yaml")
+          docker rm -f "${prefix}-artifacts-server" 2>/dev/null || true
+        fi
+
+        if [ ! -f "$config_dir/config.yaml" ]; then
+          if ! task -d "$dev_dir" --summary generate-config >/dev/null 2>&1; then
+            echo "::error::$config_dir/config.yaml not found and harvester-dev has no generate-config task"
+            exit 1
+          fi
+          # the runner user is the prefix: [a-z][a-z0-9-]*, at most 32 chars
+          prefix=$(tr 'A-Z' 'a-z' <<<"$user" | tr -c 'a-z0-9-\n' '-' | sed 's/^[^a-z]*//' | cut -c1-32 | sed 's/-*$//')
+          if [ -z "$prefix" ]; then
+            echo "::error::cannot derive a domain prefix from user '$user'; pass a config-dir with a config.yaml"
+            exit 1
+          fi
+          echo "::notice::Generating the runner configuration in $config_dir with prefix $prefix"
+          task -d "$dev_dir" generate-config -- --prefix "$prefix" --output "$config_dir"
+        fi
+
+        cp -r "$config_dir/." "$dev_dir/"
+        # ssh refuses a private key readable by others
+        if [ -f "$dev_dir/state/keys/id_rsa" ]; then
+          chmod 600 "$dev_dir/state/keys/id_rsa"
+        else
+          echo "::warning::no SSH key pair in $config_dir/state/keys, a new one is generated and golden images can't be accessed"
+        fi
+
+        echo "DEV_HOME=$dev_dir" >> "$GITHUB_OUTPUT"
+
+        # the terraform libvirt provider writes cloud-init ISOs to a fixed
+        # $TMPDIR/terraform-provider-libvirt-cloudinit; with the shared /tmp,
+        # the first runner user to create it locks the others out. Give the
+        # rest of the job this runner's own temp directory.
+        echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+    - name: Prepare admin and guest images
+      shell: bash
+      working-directory: ${{ steps.setup.outputs.DEV_HOME }}
+      run: |
+        set -euo pipefail
+        cache_dir="$HOME/harvester-dev-cache/images"
+        mkdir -p "$cache_dir" artifacts/images
+        # seed from cache, including the .last-modified markers the script uses
+        cp -al "$cache_dir/." artifacts/images/ 2>/dev/null || true
+
+        # image names are version-pinned, a complete cache needs no network at all
+        missing=0
+        while read -r name; do
+          [ -f "artifacts/images/$name" ] || missing=1
+        done < <(yq -r '.artifacts.images[].name' config.yaml)
+
+        if [ "$missing" = "0" ]; then
+          echo "All images are cached, skipping download"
+        else
+          # downloads only missing or outdated images (Last-Modified based)
+          task download-images
+          # rebuild the cache from the refreshed content (hard links, no extra space)
+          rm -rf "$cache_dir"
+          cp -al artifacts/images/. "$cache_dir/"
+        fi
+
+        # download-images.sh writes files via mktemp (mode 600); the nginx
+        # worker (uid 101) in the artifacts server cannot read them -> 403
+        chmod -R a+rX artifacts/images
