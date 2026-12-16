@@ -5,6 +5,8 @@ on:
     types: [opened, reopened, synchronize, labeled]
     paths:
       - '.github/workflows/install-test.yaml'
+      - '.github/actions/setup-harvester-dev/**'
+      - 'addons/**'
       - 'ci/**'
       - 'deploy/charts/**'
       - 'cmd/installer/**'
@@ -67,24 +69,9 @@ jobs:
           git checkout -b vagrant-run${{ github.run_number }}-${{ github.run_attempt }}
           make package-all
           make build-iso
-      - name: Clean up previous harvester-dev deployment
-        run: |
-          dev_dir="$HOME/harvester-dev"
-          if [ -d "$dev_dir" ]; then
-            cd "$dev_dir"
-            # -- --force skips the interactive confirmation in confirm-op.sh
-            task clean -- --force || echo "::warning::task clean failed, removing the directory anyway"
-            cd "$HOME"
-          fi
-          rm -rf "$dev_dir"
-          # the artifacts server bind-mounts the removed directory, stop the stale container
-          docker ps -a --format '{{.Names}}' | grep -- '-artifacts-server$' | xargs -r docker rm -f
-      - name: Clone harvester-dev
+      - name: Set up harvester-dev
         id: dev
-        run: |
-          cd $HOME
-          git clone https://github.com/harvester/harvester-dev.git harvester-dev
-          echo "DEV_HOME=$HOME/harvester-dev" >> $GITHUB_OUTPUT
+        uses: ./.github/actions/setup-harvester-dev
       - name: Generate SSH keys
         run: |
           ssh-keygen -t rsa -q -N "" -f ./ci/terraform/tmp-ssh-key
@@ -98,17 +85,6 @@ jobs:
           VERSION=${kernel_name#harvester-}
           VERSION=${VERSION%-vmlinuz-amd64}
           echo "Detected artifact version: ${VERSION}"
-
-          cp config.yaml.sample config.yaml
-
-          # the sample pins the modular virtqemud socket; hosts running the
-          # monolithic libvirtd only have libvirt-sock, so pick what exists
-          if [ -S /var/run/libvirt/virtqemud-sock ]; then
-            VALUE="qemu:///system?socket=/var/run/libvirt/virtqemud-sock"
-          else
-            VALUE="qemu:///system?socket=/var/run/libvirt/libvirt-sock"
-          fi
-          VALUE="$VALUE" yq e -i '.provider.libvirt.uri = strenv(VALUE)' config.yaml
 
           # let the smoke test reset node1's bootstrap plan when install.sh's
           # restorecon races containerd (harvester/harvester#12676)
@@ -138,36 +114,7 @@ jobs:
 
           NODE_COUNT=3 yq e -i '.node_count = env(NODE_COUNT)' config.yaml
 
-          # avoid MAC collisions between deployments on the same lab network
-          task generate-macs
           task config-check
-      - name: Prepare admin and guest images
-        working-directory: ${{ steps.dev.outputs.DEV_HOME }}
-        run: |
-          cache_dir="$HOME/harvester-dev-cache/images"
-          mkdir -p "$cache_dir" artifacts/images
-          # seed from cache, including the .last-modified markers the script uses
-          cp -al "$cache_dir/." artifacts/images/ 2>/dev/null || true
-
-          # image names are version-pinned, a complete cache needs no network at all
-          missing=0
-          while read -r name; do
-            [ -f "artifacts/images/$name" ] || missing=1
-          done < <(yq -r '.artifacts.images[].name' config.yaml)
-
-          if [ "$missing" = "0" ]; then
-            echo "All images are cached, skipping download"
-          else
-            # downloads only missing or outdated images (Last-Modified based)
-            task download-images
-            # rebuild the cache from the refreshed content (hard links, no extra space)
-            rm -rf "$cache_dir"
-            cp -al artifacts/images/. "$cache_dir/"
-          fi
-
-          # download-images.sh writes files via mktemp (mode 600); the nginx
-          # worker (uid 101) in the artifacts server cannot read them -> 403
-          chmod -R a+rX artifacts/images
       - name: Deploy Harvester cluster
         working-directory: ${{ steps.dev.outputs.DEV_HOME }}
         run: |

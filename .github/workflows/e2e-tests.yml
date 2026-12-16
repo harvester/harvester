@@ -10,6 +10,7 @@ on:
     paths:
       - '.github/workflows/e2e-tests.yml'
       - '.github/workflows/e2e-tests-factory.yml'
+      - '.github/actions/setup-harvester-dev/**'
       - 'cmd/**'
       - 'pkg/**'
       - 'vendor/**'
