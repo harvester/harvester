@@ -247,6 +247,34 @@ jobs:
         echo "Patching Harvester images to use repo $repo with tag ${{ inputs.build_version}}-${{ env.arch }}"
         task op:harvester-patch-images -- $repo ${{inputs.build_version }}-${{ env.arch }}
 
+    # The golden cluster keeps its Longhorn images when Harvester is patched.
+    # Drop this validation step once the S3 restore regression has been tested.
+    - name: Test the released backing image manager
+      if: github.event_name == 'pull_request' && github.head_ref == 'test/e2e-backup-3092'
+      timeout-minutes: 10
+      run: |
+        set -euo pipefail
+        export KUBECONFIG="$HOME/harvester-dev/kubeconfig"
+        chart=deploy/charts/harvester/charts/longhorn-1.13.1.tgz
+        image=$(tar -xOf "$chart" longhorn/values.yaml |
+          yq -e '.image.longhorn.backingImageManager | "docker.io/" + .repository + ":" + .tag' -)
+
+        patch=$(kubectl -n longhorn-system get daemonset longhorn-manager -o json |
+          jq -ce --arg image "$image" '
+            .spec.template.spec.containers[] | select(.name == "longhorn-manager") |
+            .command | index("--backing-image-manager-image") as $i |
+            if $i == null or .[$i + 1] == null then
+              error("Missing backing image manager flag or value")
+            else .[$i + 1] = $image end |
+            {spec: {template: {spec: {containers: [
+              {name: "longhorn-manager", command: .}
+            ]}}}}')
+        kubectl -n longhorn-system patch daemonset longhorn-manager --type=strategic -p "$patch"
+        kubectl -n longhorn-system rollout status daemonset/longhorn-manager --timeout=5m
+        kubectl -n longhorn-system wait settings.longhorn.io/default-backing-image-manager-image \
+          --for="jsonpath={.value}=$image" --timeout=2m
+        echo "Backing image manager for E2E: \`$image\`" >> "$GITHUB_STEP_SUMMARY"
+
     - name: Create temporary S3 backup target
       id: backup_target
       timeout-minutes: 6
