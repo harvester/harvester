@@ -127,7 +127,8 @@ const (
 	ContainerdRegistryFileName   = "registries.yaml"
 
 	BackupTargetSecretName                = "harvester-backup-target-secret"
-	InternalTLSSecretName                 = "tls-rancher-internal"
+	InternalTLSSecretName                 = "harvester-tls"
+	InternalTLSCAName                     = "harvester-ca"
 	Rke2IngressNginxAppName               = "rke2-ingress-nginx"
 	Rke2TraefikAppName                    = "rke2-traefik"
 	RancherExposeIngressName              = "rancher-expose"
@@ -246,6 +247,11 @@ const (
 
 	HarvesterInstallCordonedLabel               = prefix + "/install-cordoned"
 	HarvesterInstallCordonedProcessedAnnotation = prefix + "/install-cordoned-processed"
+	DefaultTokenTTL                             = "57600000" // time in milliseconds, equals 16 hours
+	BootstrapUserLabelKey                       = "authz.management.cattle.io/bootstrapping"
+	BootstrapUserLabelValue                     = "admin-user"
+	DefaultAdminUser                            = "admin"
+	MinPasswordLength                           = 12
 )
 
 var (
