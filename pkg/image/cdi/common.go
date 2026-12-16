@@ -178,7 +178,7 @@ func fetchImageContentLength(ctx context.Context, client *http.Client, url strin
 	// Not 200 (e.g. 403/405 on HEAD): Content-Length may describe an error page, not the image.
 	// Report the size as unknown so the caller probes the image header with GET instead.
 	if rsp.StatusCode != http.StatusOK {
-		logrus.Infof("HEAD %s returned %s, treating the image size as unknown", url, rsp.Status)
+		logrus.Infof("HEAD returned %s, treating the image size as unknown", rsp.Status)
 		return 0, nil
 	}
 	cl := rsp.Header.Get("Content-Length")

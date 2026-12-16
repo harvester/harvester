@@ -126,7 +126,7 @@ func TestInitializeDownloadImageSize(t *testing.T) {
 				}
 				// GCS streams the decoded object even when the probe sends Range.
 				if _, err := w.Write(tc.image); err != nil {
-					t.Errorf("write image: %v", err)
+					t.Logf("client closed after bounded read: %v", err)
 				}
 			}))
 			defer srv.Close()
@@ -185,7 +185,7 @@ func TestHybridISOEstimateCoversWholeFile(t *testing.T) {
 			return // no Content-Length, like gzip-stored GCS objects
 		}
 		if _, err := w.Write(hybrid); err != nil {
-			t.Errorf("write image: %v", err)
+			t.Logf("client closed after bounded read: %v", err)
 		}
 	}))
 	defer srv.Close()
