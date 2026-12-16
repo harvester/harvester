@@ -23,9 +23,13 @@ MONITORING_REGISTRY=$(resolve_registry monitoring)
 
 mkdir -p ${DIST_CHARTS_DIR}
 
+# charts.rancher.io no longer serves chart archives under assets/; its
+# index.yaml points to this OCI repository instead.
+RANCHER_CHARTS_OCI_REPO="oci://registry.suse.com/rancher/catalog"
+
 # Prepare monitoring chart
-helm pull https://charts.rancher.io/assets/rancher-monitoring-crd/rancher-monitoring-crd-${MONITORING_VERSION}.tgz -d ${DIST_CHARTS_DIR}
-helm pull https://charts.rancher.io/assets/rancher-monitoring/rancher-monitoring-${MONITORING_VERSION}.tgz -d ${DIST_CHARTS_DIR}
+helm pull ${RANCHER_CHARTS_OCI_REPO}/rancher-monitoring-crd --version ${MONITORING_VERSION} -d ${DIST_CHARTS_DIR}
+helm pull ${RANCHER_CHARTS_OCI_REPO}/rancher-monitoring --version ${MONITORING_VERSION} -d ${DIST_CHARTS_DIR}
 
 # patch rancher-monitoring chart to fix issues
 PKG_PATCH_MONITORING_PATH="${ADDONS_PATH}/packaging/config/templates/patch/rancher-monitoring"
@@ -40,8 +44,8 @@ tar zxvf ${DIST_CHARTS_DIR}/rancher-monitoring-crd-${MONITORING_VERSION}.tgz >/d
 tar zxvf ${DIST_CHARTS_DIR}/rancher-monitoring-${MONITORING_VERSION}.tgz >/dev/null --warning=no-timestamp
 
 # Prepare logging chart
-helm pull https://charts.rancher.io/assets/rancher-logging-crd/rancher-logging-crd-${LOGGING_VERSION}.tgz -d ${DIST_CHARTS_DIR}
-helm pull https://charts.rancher.io/assets/rancher-logging/rancher-logging-${LOGGING_VERSION}.tgz -d ${DIST_CHARTS_DIR}
+helm pull ${RANCHER_CHARTS_OCI_REPO}/rancher-logging-crd --version ${LOGGING_VERSION} -d ${DIST_CHARTS_DIR}
+helm pull ${RANCHER_CHARTS_OCI_REPO}/rancher-logging --version ${LOGGING_VERSION} -d ${DIST_CHARTS_DIR}
 
 # make chart sanity check
 tar zxvf ${DIST_CHARTS_DIR}/rancher-logging-crd-${LOGGING_VERSION}.tgz >/dev/null --warning=no-timestamp
