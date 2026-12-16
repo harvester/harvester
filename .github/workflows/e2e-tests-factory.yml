@@ -200,11 +200,15 @@ jobs:
 
         echo "test_results_dir=$(pwd)/e2e-results-${{ github.run_number }}-${{ github.run_attempt }}" >> "$GITHUB_ENV"
 
+    - name: Set up harvester-dev
+      uses: ./.github/actions/setup-harvester-dev
+
     - name: Create testing cluster
       run: |
-        cd $HOME/harvester-dev
-        # in case the runner is restarted, start admin first
-        task op:admin-poweron
+        cd "$HOME/harvester-dev"
+        # the clone is fresh: build the networks, node domains and the admin
+        # node before restoring the nodes from the golden image
+        task admin-up
         ./scripts/golden-prepare.sh "${{ inputs.artifact_server_url }}/isos/golden" "$golden_target_branch"
       env:
         LIBVIRT_DEFAULT_URI: "qemu:///system"
