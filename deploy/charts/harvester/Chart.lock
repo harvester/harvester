@@ -21,8 +21,8 @@ dependencies:
   repository: file://dependency_charts/csi-snapshotter
   version: 0.3.1
 - name: longhorn
-  repository: file://dependency_charts/longhorn-rc
-  version: 1.13.1-rc3
+  repository: https://charts.longhorn.io
+  version: 1.13.1
 - name: kube-vip
   repository: https://kube-vip.github.io/helm-charts
   version: 0.11.0
@@ -35,5 +35,5 @@ dependencies:
 - name: harvester-node-manager
   repository: https://charts.harvesterhci.io
   version: 1.11.0-dev.1
-digest: sha256:2840b6999595628764a4803722492bd1d0cd6a5db1376b3b765e8d1d5e4ef008
-generated: "2026-12-08T15:45:29.210286726+08:00"
+digest: sha256:d456c83edbd1312f9b45c01e1a3b2c300ffcd70cdbbf27e405a39e272351bcc7
+generated: "2026-12-16T06:02:58.65920616Z"
