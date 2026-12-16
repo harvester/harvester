@@ -3,12 +3,10 @@ package cdi
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,10 +18,6 @@ import (
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/util"
-)
-
-var (
-	ErrHeaderContentLengthNotFound = errors.New("Content-Length is not found in the header")
 )
 
 const (
@@ -138,30 +132,37 @@ func generateDVTargetStorage(vmi *harvesterv1.VirtualMachineImage) (*cdiv1.Stora
 }
 
 func resolveDownloadSizes(ctx context.Context, client *http.Client, url string) (int64, int64, error) {
-	artifactSize, lengthErr := fetchImageContentLength(ctx, client, url)
-	if lengthErr != nil && !errors.Is(lengthErr, ErrHeaderContentLengthNotFound) {
-		return 0, 0, fmt.Errorf("failed to fetch image size: %w", lengthErr)
+	artifactSize, err := fetchImageContentLength(ctx, client, url)
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to fetch image size: %w", err)
 	}
-
 	probe, err := readImageHeader(ctx, client, url, imageProbeBytes)
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to probe image header: %w", err)
 	}
-	if virtualSize, ok := qcow2Size(probe); ok {
-		if lengthErr != nil {
-			return 0, 0, fmt.Errorf("qcow2 artifact size unknown: %w", lengthErr)
+	if qcowSize, ok := qcow2Size(probe); ok {
+		if artifactSize == 0 {
+			artifactSize = qcowSize
 		}
-		return artifactSize, virtualSize, nil
+		return artifactSize, qcowSize, nil
 	}
-	if lengthErr == nil {
+	if artifactSize > 0 {
 		return artifactSize, artifactSize, nil
 	}
+
+	logrus.Info("Content-Length is unknown, estimating the image size from its header")
+	return estimateDownloadSizes(probe)
+}
+
+// estimateDownloadSizes estimates an ISO image whose Content-Length is unknown.
+func estimateDownloadSizes(probe []byte) (int64, int64, error) {
 	if estimate, ok := iso9660Size(probe); ok {
 		return estimate, estimate, nil
 	}
-	return 0, 0, fmt.Errorf("failed to fetch image size: %w", lengthErr)
+	return 0, 0, fmt.Errorf("failed to fetch image size: Content-Length is unknown and the image format is not recognized")
 }
 
+// fetchImageContentLength returns 0 when the size is unknown: no Content-Length or a non-200 HEAD response.
 func fetchImageContentLength(ctx context.Context, client *http.Client, url string) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
@@ -174,31 +175,17 @@ func fetchImageContentLength(ctx context.Context, client *http.Client, url strin
 	}
 	defer rsp.Body.Close()
 
-	cl, err := getContentLength(rsp)
-	if err != nil {
-		return 0, err
+	// Not 200 (e.g. 403/405 on HEAD): Content-Length may describe an error page, not the image.
+	// Report the size as unknown so the caller probes the image header with GET instead.
+	if rsp.StatusCode != http.StatusOK {
+		logrus.Infof("HEAD %s returned %s, treating the image size as unknown", url, rsp.Status)
+		return 0, nil
 	}
-
-	contentLength, err := strconv.ParseInt(cl, 10, 64)
-	if err != nil {
-		return 0, err
+	cl := rsp.Header.Get("Content-Length")
+	if cl == "" {
+		return 0, nil
 	}
-	return contentLength, nil
-}
-
-func getContentLength(rsp *http.Response) (string, error) {
-	if cl := rsp.Header.Get("Content-Length"); cl != "" {
-		return cl, nil
-	} else if xgcl := rsp.Header.Get("x-goog-stored-content-length"); xgcl != "" {
-		// GCS may serve decoded content while reporting the encoded size on disk.
-		encoding := strings.TrimSpace(rsp.Header.Get("x-goog-stored-content-encoding"))
-		if encoding != "" && !strings.EqualFold(encoding, "identity") {
-			return "", fmt.Errorf("%w: GCS reports only the %s-encoded size; re-upload the image without Content-Encoding", ErrHeaderContentLengthNotFound, encoding)
-		}
-		return xgcl, nil
-	}
-	// if both headers are missing, return an error
-	return "", ErrHeaderContentLengthNotFound
+	return strconv.ParseInt(cl, 10, 64)
 }
 
 func readImageHeader(ctx context.Context, client *http.Client, url string, limit int64) ([]byte, error) {
