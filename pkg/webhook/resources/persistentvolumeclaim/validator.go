@@ -180,7 +180,7 @@ func (v *pvcValidator) checkImageSize(pvc *corev1.PersistentVolumeClaim) error {
 	if pvcSize.Cmp(*minSize) < 0 {
 		message := fmt.Sprintf("volume %q size (%s) must be at least %s to match the size of image %q",
 			util.GetNamespacedName(pvc), pvcSize.String(), minSize.String(), util.GetNamespacedName(image))
-		return werror.NewInvalidError(message, "spec.resources.requests.storage")
+		return werror.NewInvalidError(message, storageRequestField)
 	}
 
 	return nil
