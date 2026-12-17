@@ -3,9 +3,9 @@ package cdi
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"sync"
@@ -21,13 +21,14 @@ import (
 	"github.com/harvester/harvester/pkg/util"
 )
 
-var (
-	ErrHeaderContentLengthNotFound = errors.New("Content-Length is not found in the header")
-)
-
 const (
 	tickTimeout = 60 * time.Second
 	tickPolling = 1 * time.Second
+
+	isoDescriptorOffset = 16 * 2048
+	isoPVDEnd           = isoDescriptorOffset + 2048
+	imageProbeBytes     = isoPVDEnd
+	mib                 = 1 << 20
 )
 
 type ProgressUpdater struct {
@@ -131,7 +132,39 @@ func generateDVTargetStorage(vmi *harvesterv1.VirtualMachineImage) (*cdiv1.Stora
 	return targetDVStorage, nil
 }
 
-func fetchImageSize(ctx context.Context, client *http.Client, url string) (int64, error) {
+func resolveDownloadSizes(ctx context.Context, client *http.Client, url string) (int64, int64, error) {
+	artifactSize, err := fetchImageContentLength(ctx, client, url)
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to fetch image size: %w", err)
+	}
+	probe, err := readImageHeader(ctx, client, url, imageProbeBytes)
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to probe image header: %w", err)
+	}
+	if qcowSize, ok := qcow2Size(probe); ok {
+		if artifactSize == 0 {
+			artifactSize = qcowSize
+		}
+		return artifactSize, qcowSize, nil
+	}
+	if artifactSize > 0 {
+		return artifactSize, artifactSize, nil
+	}
+
+	logrus.Info("Content-Length is unknown, estimating the image size from its header")
+	return estimateDownloadSizes(probe)
+}
+
+// estimateDownloadSizes estimates an ISO image whose Content-Length is unknown.
+func estimateDownloadSizes(probe []byte) (int64, int64, error) {
+	if estimate, ok := iso9660Size(probe); ok {
+		return estimate, estimate, nil
+	}
+	return 0, 0, fmt.Errorf("failed to fetch image size: Content-Length is unknown and the image format is not recognized")
+}
+
+// fetchImageContentLength returns 0 when the size is unknown: no Content-Length or a non-200 HEAD response.
+func fetchImageContentLength(ctx context.Context, client *http.Client, url string) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
 		return 0, err
@@ -143,66 +176,71 @@ func fetchImageSize(ctx context.Context, client *http.Client, url string) (int64
 	}
 	defer rsp.Body.Close()
 
-	cl, err := getContentLength(rsp)
-	if err != nil {
-		return 0, err
+	// Not 200 (e.g. 403/405 on HEAD): Content-Length may describe an error page, not the image.
+	// Report the size as unknown so the caller probes the image header with GET instead.
+	if rsp.StatusCode != http.StatusOK {
+		logrus.Infof("HEAD returned %s, treating the image size as unknown", rsp.Status)
+		return 0, nil
 	}
-
-	contentLength, err := strconv.ParseInt(cl, 10, 64)
-	if err != nil {
-		return 0, err
+	cl := rsp.Header.Get("Content-Length")
+	if cl == "" {
+		return 0, nil
 	}
-	return contentLength, nil
+	return strconv.ParseInt(cl, 10, 64)
 }
 
-func getContentLength(rsp *http.Response) (string, error) {
-	if cl := rsp.Header.Get("Content-Length"); cl != "" {
-		return cl, nil
-	} else if xgcl := rsp.Header.Get("x-goog-stored-content-length"); xgcl != "" {
-		// fallback to x-goog-stored-content-length if Content-Length is not available
-		return xgcl, nil
-	}
-	// if both headers are missing, return an error
-	return "", ErrHeaderContentLengthNotFound
-}
-
-func fetchImageVirtualSize(ctx context.Context, client *http.Client, url string) (int64, error) {
+func readImageHeader(ctx context.Context, client *http.Client, url string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	req.Header.Set("Range", "bytes=0-127")
+	// Leave Accept-Encoding unset so GCS can serve decoded bytes for gzip-stored images.
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", limit-1))
 
 	rsp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer rsp.Body.Close()
-
-	// Use LimitReader to prevent OOM, some http servers may ignore the Range header and return full content
-	// which may lead to OOM if the image is too large
-	limitedReader := io.LimitReader(rsp.Body, 128)
-	rawContent, err := io.ReadAll(limitedReader)
-	if err != nil {
-		return 0, err
+	if rsp.StatusCode != http.StatusOK && rsp.StatusCode != http.StatusPartialContent {
+		return nil, fmt.Errorf("unexpected GET response: %s", rsp.Status)
 	}
 
-	if len(rawContent) < 128 {
-		return 0, fmt.Errorf("content length is less than 128 bytes")
+	// Servers may ignore Range and send the entire image.
+	return io.ReadAll(io.LimitReader(rsp.Body, limit))
+}
+
+// qcow2Size reads the virtual size from bytes 24–31 of a qcow2 header.
+// REF: https://www.qemu.org/docs/master/interop/qcow2.html
+func qcow2Size(probe []byte) (int64, bool) {
+	if len(probe) < 32 || string(probe[:4]) != "QFI\xfb" {
+		return 0, false
 	}
-
-	// REF: https://gitlab.com/qemu-project/qemu/-/blob/master/docs/interop/qcow2.txt
-	// 0-3 bytes are the magic number, should be "QFI\xfb" for qcow format
-	magicNumber := rawContent[0:4]
-	if string(magicNumber) != "QFI\xfb" {
-		logrus.Infof("Magic number is not correct: %v, this image is not qcow format", magicNumber)
-		return 0, nil
+	size := binary.BigEndian.Uint64(probe[24:32])
+	if size == 0 || size > math.MaxInt64 {
+		return 0, false
 	}
+	return int64(size), true //nolint:gosec
+}
 
-	// 24-31 bytes are the virtual size
-	virtualSizeRaw := rawContent[24:32]
-	virtualSize := binary.BigEndian.Uint64(virtualSizeRaw)
-
-	// ensure the virtual size is not too large, skip gosec G115
-	return int64(virtualSize), nil //nolint:gosec
+// iso9660Size estimates the image size from the primary volume descriptor.
+// REF: ECMA-119, Primary Volume Descriptor (https://ecma-international.org/publications-and-standards/standards/ecma-119/).
+func iso9660Size(probe []byte) (int64, bool) {
+	// shortcut: only check the first descriptor sector; widen the probe if releases put the primary descriptor later.
+	if len(probe) < isoPVDEnd {
+		return 0, false
+	}
+	pvd := probe[isoDescriptorOffset:isoPVDEnd]
+	if string(pvd[:7]) != "\x01CD001\x01" {
+		return 0, false
+	}
+	blocks := binary.LittleEndian.Uint32(pvd[80:84])
+	blockSize := binary.LittleEndian.Uint16(pvd[128:130])
+	if blocks == 0 || blocks != binary.BigEndian.Uint32(pvd[84:88]) ||
+		blockSize != binary.BigEndian.Uint16(pvd[130:132]) || (blockSize != 512 && blockSize != 1024 && blockSize != 2048) {
+		return 0, false
+	}
+	// Leave 1 MiB for data after the ISO 9660 volume, such as a hybrid ISO's backup GPT.
+	size := int64(blocks)*int64(blockSize) + mib
+	return (size + mib - 1) / mib * mib, true
 }
