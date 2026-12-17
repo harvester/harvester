@@ -177,30 +177,29 @@ func (b *Backend) isDataVolumeCreated(vmImg *harvesterv1.VirtualMachineImage) (b
 	return true, nil
 }
 
+// initializeImageSizes records the sizes before the DataVolume is created, unless they are already set.
+func (b *Backend) initializeImageSizes(vmImg *harvesterv1.VirtualMachineImage, virtualSize, size int64) (*harvesterv1.VirtualMachineImage, error) {
+	if vmImg.Status.Size != 0 || vmImg.Status.VirtualSize != 0 {
+		return vmImg, nil
+	}
+	logrus.Infof("Update VM Image size (%v) and virtual size (%v) before we create the DataVolume", size, virtualSize)
+	updatedVMImg, err := b.vmio.UpdateVirtualSizeAndSize(vmImg, virtualSize, size)
+	if err != nil {
+		return vmImg, fmt.Errorf("failed to update VM Image size and virtual size: %v", err)
+	}
+	// use latest updated VM Image
+	return updatedVMImg, nil
+}
+
 func (b *Backend) initializeDownload(vmImg *harvesterv1.VirtualMachineImage) (*harvesterv1.VirtualMachineImage, error) {
-	virtualSize, err := fetchImageVirtualSize(b.ctx, &b.httpClient, b.vmio.GetURL(vmImg))
+	artifactSize, virtualSize, err := resolveDownloadSizes(b.ctx, &b.httpClient, b.vmio.GetURL(vmImg))
 	if err != nil {
-		return vmImg, fmt.Errorf("failed to fetch image virtual size: %v", err)
+		return vmImg, err
 	}
 
-	size, err := fetchImageSize(b.ctx, &b.httpClient, b.vmio.GetURL(vmImg))
+	vmImg, err = b.initializeImageSizes(vmImg, virtualSize, artifactSize)
 	if err != nil {
-		return vmImg, fmt.Errorf("failed to fetch image size: %v", err)
-	}
-
-	// means the image is not qcow format
-	if virtualSize == 0 {
-		virtualSize = size
-	}
-
-	if vmImg.Status.Size == 0 && vmImg.Status.VirtualSize == 0 {
-		logrus.Infof("Update VM Image size (%v) and virtual size (%v) before we create the DataVolume", size, virtualSize)
-		updatedVMImg, err := b.vmio.UpdateVirtualSizeAndSize(vmImg, virtualSize, size)
-		if err != nil {
-			return vmImg, fmt.Errorf("failed to update VM Image size and virtual size: %v", err)
-		}
-		// use latest updated VM Image
-		vmImg = updatedVMImg
+		return vmImg, err
 	}
 
 	// Ensure additional CA ConfigMap exists in the VM image namespace.
@@ -307,16 +306,9 @@ func (b *Backend) initializeExportFromVolume(vmImg *harvesterv1.VirtualMachineIm
 		return vmImg, fmt.Errorf("failed to get source PVC %s/%s: %v", vmImg.Spec.PVCNamespace, vmImg.Spec.PVCName, err)
 	}
 	size := sourcePVC.Status.Capacity.Storage().Value()
-	virtualSize := size
-
-	if vmImg.Status.Size == 0 && vmImg.Status.VirtualSize == 0 {
-		logrus.Infof("Update VM Image size (%v) and virtual size (%v) before we create the DataVolume", size, virtualSize)
-		updatedVMImg, err := b.vmio.UpdateVirtualSizeAndSize(vmImg, virtualSize, size)
-		if err != nil {
-			return vmImg, fmt.Errorf("failed to update VM Image size and virtual size: %v", err)
-		}
-		// use latest updated VM Image
-		vmImg = updatedVMImg
+	vmImg, err = b.initializeImageSizes(vmImg, size, size)
+	if err != nil {
+		return vmImg, err
 	}
 
 	dvName := b.vmio.GetName(vmImg)
