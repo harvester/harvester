@@ -41,8 +41,11 @@ func (h *Handler) OnVmiChanged(_ string, vmi *kubevirtv1.VirtualMachineInstance)
 		return vmi, nil
 	}
 
-	if err := h.resetOrphanedMigrationState(vmi); err != nil {
+	if reset, err := h.resetOrphanedMigrationState(vmi); err != nil {
 		return vmi, err
+	} else if reset {
+		// the VMI was updated, so this copy is stale; the update event triggers the next reconcile
+		return vmi, nil
 	}
 
 	if vmi.Status.MigrationState == nil {
@@ -81,19 +84,20 @@ func (h *Handler) OnVmiChanged(_ string, vmi *kubevirtv1.VirtualMachineInstance)
 // The state is normally reset when the migration finishes, but if that last update is lost (for example,
 // a conflict while the migration object is being deleted), nothing would ever reset it again and the VM
 // would look like it is still migrating.
-func (h *Handler) resetOrphanedMigrationState(vmi *kubevirtv1.VirtualMachineInstance) error {
+// It returns true when the state was reset and the VMI object was updated.
+func (h *Handler) resetOrphanedMigrationState(vmi *kubevirtv1.VirtualMachineInstance) (bool, error) {
 	migrationUID := vmi.Annotations[util.AnnotationMigrationUID]
 	if migrationUID == "" || h.vmimCache == nil {
-		return nil
+		return false, nil
 	}
 
 	vmims, err := h.vmimCache.List(vmi.Namespace, labels.Everything())
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, vmim := range vmims {
 		if string(vmim.UID) == migrationUID {
-			return nil
+			return false, nil
 		}
 	}
 
@@ -105,14 +109,17 @@ func (h *Handler) resetOrphanedMigrationState(vmi *kubevirtv1.VirtualMachineInst
 	}).Warn("The migration of the VMI no longer exists, resetting the VMI migration state")
 
 	if exist, err := h.isNamespaceManagedByResourceQuota(vmi.Namespace); err != nil {
-		return fmt.Errorf("failed to check if the namespace is managed by the resource quota: %w", err)
+		return false, fmt.Errorf("failed to check if the namespace is managed by the resource quota: %w", err)
 	} else if exist {
 		if err := h.restoreResourceQuotaWithVMI(vmi); err != nil {
-			return fmt.Errorf("failed to restore resource quota of vmi %s/%s: %w", vmi.Namespace, vmi.Name, err)
+			return false, fmt.Errorf("failed to restore resource quota of vmi %s/%s: %w", vmi.Namespace, vmi.Name, err)
 		}
 	}
 
-	return h.resetHarvesterMigrationStateInVmiAndSyncVM(vmi)
+	if err := h.resetHarvesterMigrationStateInVmiAndSyncVM(vmi); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (h *Handler) resetHarvesterMigrationStateInVMI(vmi *kubevirtv1.VirtualMachineInstance) error {

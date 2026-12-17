@@ -16,6 +16,7 @@ import (
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apimachinery/pkg/types"
 	fakecore "k8s.io/client-go/kubernetes/fake"
 	restfake "k8s.io/client-go/rest/fake"
 	kubevirtv1 "kubevirt.io/api/core/v1"
@@ -133,6 +134,53 @@ func TestHandler_OnVmimChanged_Deleted(t *testing.T) {
 			name:               "deleted migration is not the one in the VMI annotation: nothing changes",
 			vmi:                newVMI(otherVmimUID, StateMigrating),
 			vmim:               newVMIM(kubevirtv1.MigrationScheduling, true),
+			wantVMIUpdated:     false,
+			wantRQMigratingKey: true,
+		},
+		{
+			name:               "deleted migration in phase Running is handed off: state and quota are kept",
+			vmi:                newVMI(vmimUID, StateMigrating),
+			vmim:               newVMIM(kubevirtv1.MigrationRunning, true),
+			wantVMIUpdated:     false,
+			wantRQMigratingKey: true,
+		},
+		{
+			name: "deleted migration synchronized with the VMI but not completed: state and quota are kept",
+			vmi: func() *kubevirtv1.VirtualMachineInstance {
+				vmi := newVMI(vmimUID, StateMigrating)
+				vmi.Status.MigrationState = &kubevirtv1.VirtualMachineInstanceMigrationState{MigrationUID: types.UID(vmimUID)}
+				return vmi
+			}(),
+			vmim:               newVMIM(kubevirtv1.MigrationScheduled, true),
+			wantVMIUpdated:     false,
+			wantRQMigratingKey: true,
+		},
+		{
+			name: "terminal migration deleted after the VMI handler cleared the annotation: quota is restored",
+			vmi: func() *kubevirtv1.VirtualMachineInstance {
+				vmi := newVMI(vmimUID, StateMigrating)
+				vmi.Annotations = map[string]string{"example.com/other": "value"}
+				return vmi
+			}(),
+			vmim:               newVMIM(kubevirtv1.MigrationFailed, true),
+			wantVMIUpdated:     false,
+			wantRQMigratingKey: false,
+		},
+		{
+			name: "unfinished migration deleted and the annotation is empty: nothing changes",
+			vmi: func() *kubevirtv1.VirtualMachineInstance {
+				vmi := newVMI(vmimUID, StateMigrating)
+				vmi.Annotations = map[string]string{"example.com/other": "value"}
+				return vmi
+			}(),
+			vmim:               newVMIM(kubevirtv1.MigrationScheduling, true),
+			wantVMIUpdated:     false,
+			wantRQMigratingKey: true,
+		},
+		{
+			name:               "terminal migration deleted is not the one in the VMI annotation: nothing changes",
+			vmi:                newVMI(otherVmimUID, StateMigrating),
+			vmim:               newVMIM(kubevirtv1.MigrationSucceeded, true),
 			wantVMIUpdated:     false,
 			wantRQMigratingKey: true,
 		},
@@ -288,4 +336,42 @@ func TestHandler_OnVmiChanged_OrphanedMigrationState(t *testing.T) {
 			}
 		})
 	}
+}
+
+// the orphan reset updates the VMI once; the completion branch must not send a second update from the stale object
+func TestHandler_OnVmiChanged_OrphanedMigrationStateCompleted(t *testing.T) {
+	clientset := fakecore.NewSimpleClientset()
+	harvFakeClient := fakegenerated.NewSimpleClientset()
+
+	vmi := &kubevirtv1.VirtualMachineInstance{
+		ObjectMeta: v1.ObjectMeta{
+			Name:      "vm1",
+			Namespace: resourceQuotaNamespace,
+			UID:       uid,
+			Annotations: map[string]string{
+				util.AnnotationMigrationUID:   vmimUID,
+				util.AnnotationMigrationState: StateMigrating,
+			},
+		},
+		Status: kubevirtv1.VirtualMachineInstanceStatus{
+			MigrationState: &kubevirtv1.VirtualMachineInstanceMigrationState{
+				MigrationUID: types.UID(vmimUID),
+				Completed:    true,
+			},
+		},
+	}
+	require.NoError(t, harvFakeClient.Tracker().Add(vmi), errMockTrackerAdd)
+
+	restClient, updated := vmiRESTClient(t)
+	h := &Handler{
+		rqCache:    fakeclients.ResourceQuotaCache(clientset.CoreV1().ResourceQuotas),
+		vmiCache:   fakeclients.VirtualMachineInstanceCache(harvFakeClient.KubevirtV1().VirtualMachineInstances),
+		vmimCache:  fakeclients.VirtualMachineInstanceMigrationCache(harvFakeClient.KubevirtV1().VirtualMachineInstanceMigrations),
+		vmCache:    fakeclients.VirtualMachineCache(harvFakeClient.KubevirtV1().VirtualMachines),
+		restClient: restClient,
+	}
+
+	_, err := h.OnVmiChanged("", vmi)
+	require.NoError(t, err)
+	assert.Len(t, *updated, 1)
 }
