@@ -75,6 +75,8 @@ Support engineers can read `LinkMonitor` `nic` from the support bundle to see wh
    | Port type | LLDP 802.3 MAC/PHY MAU type, for example `10GBASE-T` or `1000BASE-T full duplex` |
    | Protocol | `LLDP`, `CDP`, or both. An LLDP entry and a CDP entry are merged into one row when they have the same device name and port ID, their management addresses do not conflict, and the match is unambiguous. Entries of the same protocol are never merged, because the agent reports one entry per chassis ID and port ID |
 
+   The table also lists each neighbor once, even when two `LinkMonitor`s report it (see [Duplicate neighbors](#duplicate-neighbors-from-overlapping-linkmonitors)).
+
    A NIC without a neighbor shows "No LLDP or CDP neighbor discovered" (or "Link down"). When the mode of the `nic` `LinkMonitor` is `Disabled`, an information banner above the table states that neighbor discovery is disabled on the `nic` `LinkMonitor` and how to enable it, so an empty table is not mistaken for a switch that sends no frames. The banner does not say that discovery is off on the host: another `LinkMonitor` that matches the same NICs with mode `Receive` or `TransmitReceive` still runs discovery (and transmission) on them, as described in [Implementation Overview](#implementation-overview), and the table still shows the neighbors that such a `LinkMonitor` reports.
 3. When a NIC reports more than one neighbor, a warning explains that a switch without LLDP support is probably in the path and that some of the devices are not directly connected.
 4. An administrator can change the mode on the `nic` `LinkMonitor`:
@@ -83,7 +85,13 @@ Support engineers can read `LinkMonitor` `nic` from the support bundle to see wh
    kubectl patch linkmonitor nic --type merge -p '{"spec":{"neighborDiscovery":{"mode":"TransmitReceive"}}}'
    ```
 
-   The modes are `Disabled`, `Receive` (default), and `TransmitReceive`. A follow-up can expose this as a Harvester setting or as a field in the UI.
+   The modes are:
+
+   - `Disabled`: this `LinkMonitor` does not request discovery.
+   - `Receive` (default): the agent receives LLDP and CDP frames. It sends nothing.
+   - `TransmitReceive`: the agent receives LLDP and CDP frames, exactly as in `Receive` mode, and also sends LLDP frames. Both modes therefore receive LLDP; only `TransmitReceive` transmits it. CDP is never sent.
+
+   A follow-up can expose this as a Harvester setting or as a field in the UI.
 5. Neighbors expire when their TTL runs out (120 seconds for most switches), when a switch sends a shutdown frame (TTL 0), or immediately when the link goes down.
 
 ### API changes
@@ -155,6 +163,18 @@ status:
         capabilities: [bridge, router]
 ```
 
+#### Duplicate neighbors from overlapping `LinkMonitor`s
+
+When two `LinkMonitor`s request the same NIC (for example `nic` and another `LinkMonitor` with a broader link rule), the agent copies the same neighbor table into the status of both. A reader that collects the neighbors of a node from all `LinkMonitor`s sees every neighbor twice. The data model keeps both copies. Consumers deduplicate them with this identity key:
+
+- node name, interface name, protocol, chassis ID, and port ID.
+
+Rules:
+
+- Two entries with the same key are copies of one neighbor, and the consumer keeps one of them. If their other fields differ, it keeps the entry from the `LinkMonitor` with the alphabetically first name, so the result is stable.
+- Two entries with a different chassis ID or a different port ID are different neighbors, even when the system name is the same. They are never merged. This keeps the neighbors of an unmanaged switch (several chassis IDs on one NIC) and of a switch with several ports separate.
+- The deduplication runs first. The multi-neighbor warning and the LLDP/CDP merge use the deduplicated list, so overlapping `LinkMonitor`s alone never cause the warning.
+
 The fields contain no timestamps or TTL values, so the status changes only when a neighbor appears, disappears, or changes. Periodic LLDP refreshes do not update the resource.
 
 ## Design
@@ -182,13 +202,13 @@ network-controller-harvester:
 - The `nic` `LinkMonitor` (created by the manager for all `device` links) is the natural owner. Any other `LinkMonitor` that matches physical NICs also gets neighbors, unless its mode is `Disabled`.
 - Overlapping `LinkMonitor`s: the manager keeps the set of NICs that each `LinkMonitor` requests and runs one listener per NIC for the union of these sets.
   - A NIC is listened on while at least one matching `LinkMonitor` has mode `Receive` or `TransmitReceive`. A `Disabled` `LinkMonitor` requests nothing; it does not stop discovery that another `LinkMonitor` requests.
-  - LLDP is sent on a NIC while at least one matching `LinkMonitor` has mode `TransmitReceive`.
+  - LLDP is sent on a NIC only while at least one matching `LinkMonitor` has mode `TransmitReceive`. `Receive` and `TransmitReceive` both receive LLDP and CDP; a `Receive` request never causes transmission.
   - The neighbors are copied only into the status of the `LinkMonitor`s that request discovery on that NIC. A `Disabled` `LinkMonitor` shows no neighbors.
   - When a `LinkMonitor` is deleted, or changes its mode or link rule, its request is removed and the rules above are applied again to the remaining requests. Transmission on a NIC stops when the last `TransmitReceive` request for that NIC is removed, even if `Receive` requests remain. The listener stops only when no remaining `LinkMonitor` requests that NIC.
 
 harvester-ui-extension:
 
-- `pkg/harvester/utils/link-neighbors.js`: collects the physical NICs of a node from all `LinkMonitor`s, merges the LLDP and CDP entries of the same switch port (never two entries of the same protocol), and flags NICs with more than one neighbor.
+- `pkg/harvester/utils/link-neighbors.js`: collects the physical NICs of a node from all `LinkMonitor`s, removes duplicate copies of the same neighbor (identity key: node, interface, protocol, chassis ID, port ID; see [Duplicate neighbors](#duplicate-neighbors-from-overlapping-linkmonitors)), merges the LLDP and CDP entries of the same switch port (never two entries of the same protocol), and flags NICs with more than one neighbor after the deduplication.
 - `pkg/harvester/detail/harvesterhci.io.host/HarvesterHostNics.vue`: the **Physical NICs** tab.
 
 Notes for administrators (for the documentation):
@@ -205,7 +225,7 @@ Unit tests (included):
 - A frame built by the transmit code decodes back into the same values.
 - Truncated and unrelated frames are rejected.
 - The manager learns neighbors, does not report a change for a refresh, expires neighbors after the TTL, and stops listening when the owner goes away.
-- UI: NIC collection per node, LLDP/CDP merge, no merge of neighbors that share a system name and port ID but have different chassis IDs, rows for NICs without neighbors, the multi-neighbor warning, and port formatting.
+- UI: NIC collection per node, deduplication of the same neighbor reported by two `LinkMonitor`s (one row, no multi-neighbor warning), no deduplication of neighbors with the same protocol, interface, and port ID but a different chassis ID (or the same chassis ID but a different port ID), LLDP/CDP merge, no merge of neighbors that share a system name and port ID but have different chassis IDs, rows for NICs without neighbors, the multi-neighbor warning, and port formatting.
 
 Integration (lab, Harvester v1.10.0-rc4 single node, patched agent image):
 
@@ -214,7 +234,7 @@ Integration (lab, Harvester v1.10.0-rc4 single node, patched agent image):
 3. TransmitReceive mode: the CRS510 (`/ip/neighbor/print`) and `lldpd` on another host (`lldpcli show neighbors`) list `p5820`, port `eno1`, `Harvester v1.10.0-rc4 (kernel 6.12.0-160000.41-default)`, and `10.0.0.238`.
 4. Back to Receive mode: the node stops sending, and the CRS510 removed the entry 116 seconds later (TTL 120 seconds).
 
-To be added before release: a manager unit test for overlapping owners (one `Receive` and one `TransmitReceive` owner on the same NIC give one listener that transmits; removing the `TransmitReceive` owner stops transmission but keeps the listener; removing the last owner stops the listener), an integration test with two `LinkMonitor`s that match the same NIC with different modes (`Disabled` on `nic` and `TransmitReceive` on another `LinkMonitor`: the NIC is listened on and transmits, the Physical NICs tab shows the `nic` banner and the neighbors that the other `LinkMonitor` reports), including deletion of each of them, a downgrade test that follows the procedure in [Upgrade strategy](#upgrade-strategy), a link-down test on a node with a spare NIC (the code flushes the neighbors of a link that is down; this was not lab-tested because the test node has a single NIC), a multi-node test on a cluster with a bond on managed switches, and a Robot test that checks `status.linkStatus[*][*].neighbors` on clusters that have an LLDP-capable switch (skipped otherwise).
+To be added before release: a manager unit test for overlapping owners (one `Receive` and one `TransmitReceive` owner on the same NIC give one listener that transmits; removing the `TransmitReceive` owner stops transmission but keeps the listener; removing the last owner stops the listener), an integration test with two `LinkMonitor`s that match the same NIC with different modes (`Disabled` on `nic` and `TransmitReceive` on another `LinkMonitor`: the NIC is listened on and transmits, the Physical NICs tab shows the `nic` banner and the neighbors that the other `LinkMonitor` reports), an integration test with `nic` on `Receive` and another `LinkMonitor` on `TransmitReceive` for the same NIC (both statuses hold the same neighbor, and the tab shows each neighbor once without the multi-neighbor warning; behind an unmanaged switch, distinct chassis IDs stay separate rows), including deletion of each of them, a downgrade test that follows the procedure in [Upgrade strategy](#upgrade-strategy), a link-down test on a node with a spare NIC (the code flushes the neighbors of a link that is down; this was not lab-tested because the test node has a single NIC), a multi-node test on a cluster with a bond on managed switches, and a Robot test that checks `status.linkStatus[*][*].neighbors` on clusters that have an LLDP-capable switch (skipped otherwise).
 
 ### Upgrade strategy
 
