@@ -815,8 +815,8 @@ func isDrained(node *corev1.Node) bool {
 // strategy, which the running pod doesn't have). On top of them, KubeVirt adds rules of its own:
 //   - the architecture node selector and the cluster-wide node selectors of the KubeVirt
 //     configuration, which the VMI may override;
-//   - node labels under kubevirt.io domains, such as the schedulable, CPU model and CPU feature
-//     labels, which are taken from the running pod;
+//   - node labels that KubeVirt generates from the VMI spec, such as the schedulable, CPU model and
+//     CPU feature labels, which are taken from the running pod;
 //   - required DoesNotExist expressions for forbidden CPU features and for obsolete host models,
 //     which are added to every node selector term.
 //
@@ -846,7 +846,7 @@ func (h *vmActionHandler) getMigrationTargetNodeAffinity(vmi *kubevirtv1.Virtual
 	maps.Copy(nodeSelector, clusterWideNodeSelectors)
 	maps.Copy(nodeSelector, vmi.Spec.NodeSelector)
 	for key, value := range vmiPod.Spec.NodeSelector {
-		if isKubeVirtNodeLabel(key) {
+		if isKubeVirtGeneratedNodeLabel(vmi, key) {
 			nodeSelector[key] = value
 		}
 	}
@@ -925,11 +925,65 @@ func withKubeVirtNodeAffinity(vmi *kubevirtv1.VirtualMachineInstance) *corev1.Af
 	return affinity
 }
 
-// isKubeVirtNodeLabel tells whether a node label key is one that KubeVirt manages, such as
-// kubevirt.io/schedulable or cpu-model.node.kubevirt.io/<model>.
-func isKubeVirtNodeLabel(key string) bool {
-	prefix, _, found := strings.Cut(key, "/")
-	return found && (prefix == "kubevirt.io" || strings.HasSuffix(prefix, ".kubevirt.io"))
+// tscFrequencySchedulingLabel is the prefix of the node selector that KubeVirt adds for a manual
+// TSC frequency (the constant is not exported by the KubeVirt API package).
+const tscFrequencySchedulingLabel = "scheduling.node.kubevirt.io/tsc-frequency"
+
+// isKubeVirtGeneratedNodeLabel tells whether the key is a node selector that virt-controller
+// generates for the virt-launcher pod from the current spec of the VMI. A key under a kubevirt.io
+// domain that the user set and later removed from the VMI is not generated, so the running pod may
+// still have it but the migration target pod will not.
+func isKubeVirtGeneratedNodeLabel(vmi *kubevirtv1.VirtualMachineInstance, key string) bool {
+	switch key {
+	case kubevirtv1.NodeSchedulable,
+		kubevirtv1.RealtimeLabel,
+		kubevirtv1.SEVLabel,
+		kubevirtv1.SEVESLabel,
+		kubevirtv1.SEVSNPLabel,
+		kubevirtv1.SecureExecutionLabel,
+		kubevirtv1.TDXLabel:
+		return true
+	case kubevirtv1.CPUManager:
+		return vmi.IsCPUDedicated()
+	}
+
+	cpu := vmi.Spec.Domain.CPU
+	hostModel := cpu == nil || cpu.Model == "" || cpu.Model == kubevirtv1.CPUModeHostModel
+	switch {
+	case strings.HasPrefix(key, kubevirtv1.SupportedHostModelMigrationCPU):
+		// The migration controller adds the host model of the source node to the target pod.
+		return hostModel
+	case strings.HasPrefix(key, kubevirtv1.CPUModelLabel):
+		return cpu != nil && cpu.Model != "" && key == kubevirtv1.CPUModelLabel+cpu.Model
+	case strings.HasPrefix(key, kubevirtv1.CPUFeatureLabel):
+		if hostModel {
+			// The migration controller adds the required features of the host model of the source node.
+			return true
+		}
+		for _, feature := range cpu.Features {
+			if (feature.Policy == "" || feature.Policy == "require") && key == kubevirtv1.CPUFeatureLabel+feature.Name {
+				return true
+			}
+		}
+		return false
+	case strings.HasPrefix(key, kubevirtv1.SupportedMachineTypeLabel):
+		machineType := ""
+		if vmi.Status.Machine != nil && vmi.Status.Machine.Type != "" {
+			machineType = vmi.Status.Machine.Type
+		} else if vmi.Spec.Domain.Machine != nil {
+			machineType = vmi.Spec.Domain.Machine.Type
+		}
+		return machineType != "" && key == kubevirtv1.SupportedMachineTypeLabel+machineType
+	case strings.HasPrefix(key, kubevirtv1.VMArchLabel):
+		return vmi.Spec.Architecture != "" && key == kubevirtv1.VMArchLabel+vmi.Spec.Architecture
+	case strings.HasPrefix(key, kubevirtv1.HypervLabel), strings.HasPrefix(key, kubevirtv1.CPUModelVendorLabel):
+		// KubeVirt generates these only from the Hyper-V features of the VMI.
+		return vmi.Spec.Domain.Features != nil && vmi.Spec.Domain.Features.Hyperv != nil
+	case strings.HasPrefix(key, tscFrequencySchedulingLabel):
+		// KubeVirt generates this only from the TSC frequency in the topology hints of the VMI.
+		return vmi.Status.TopologyHints != nil && vmi.Status.TopologyHints.TSCFrequency != nil
+	}
+	return false
 }
 
 func (h *vmActionHandler) getVMIPod(vmi *kubevirtv1.VirtualMachineInstance) (*corev1.Pod, error) {

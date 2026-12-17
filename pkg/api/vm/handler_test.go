@@ -1406,6 +1406,57 @@ func Test_vmActionHandler_findMigratableNodesByVMI(t *testing.T) {
 			},
 			want: []string{"node6"},
 		},
+		{
+			name: "User selector removed from the VMI is not restored from the running pod",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-removed-selector", Namespace: "default", UID: "vmi-removed-selector-uid"},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						Domain: kubevirtv1.DomainSpec{CPU: &kubevirtv1.CPU{Model: "EPYC-Rome"}},
+					},
+					Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-removed-selector", Namespace: "default", UID: "pod-removed-selector-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-removed-selector-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{
+						kubevirtv1.CPUModelLabel + "EPYC-Rome": "true",
+						kubevirtv1.CPUFeatureLabel + "avx2":    "true",
+						kubevirtv1.NodeSchedulable:             "true",
+					}},
+				}},
+			},
+			want: []string{"node4", "node5"},
+		},
+		{
+			name: "KubeVirt generated selectors of the VMI CPU features are restored from the running pod",
+			args: args{
+				vmi: &kubevirtv1.VirtualMachineInstance{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-generated-selector", Namespace: "default", UID: "vmi-generated-selector-uid"},
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{
+						Domain: kubevirtv1.DomainSpec{CPU: &kubevirtv1.CPU{
+							Model:    "EPYC-Rome",
+							Features: []kubevirtv1.CPUFeature{{Name: "xsaves", Policy: "require"}},
+						}},
+					},
+					Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+				},
+				pods: []*corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "virt-launcher-test-generated-selector", Namespace: "default", UID: "pod-generated-selector-uid",
+						Labels: map[string]string{kubevirtv1.CreatedByLabel: "vmi-generated-selector-uid"},
+					},
+					Spec: corev1.PodSpec{NodeName: "node1", NodeSelector: map[string]string{
+						kubevirtv1.CPUModelLabel + "EPYC-Rome": "true",
+						kubevirtv1.CPUFeatureLabel + "xsaves":  "true",
+						kubevirtv1.NodeSchedulable:             "true",
+					}},
+				}},
+			},
+			want: []string{"node4"},
+		},
 	}
 
 	fakeNodeList := []*corev1.Node{
