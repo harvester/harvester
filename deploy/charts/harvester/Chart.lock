@@ -34,12 +34,6 @@ dependencies:
   version: 0.1.1
 - name: harvester-node-manager
   repository: https://charts.harvesterhci.io
-<<<<<<< HEAD
   version: 1.10.0-rc5
-digest: sha256:2e1a08e81dae83253d92864542a1fc43e8a1aa00784f67d7f58b0e0cf59b800b
-generated: "2026-12-10T11:56:42.071340958Z"
-=======
-  version: 1.11.0-dev.1
-digest: sha256:d456c83edbd1312f9b45c01e1a3b2c300ffcd70cdbbf27e405a39e272351bcc7
-generated: "2026-12-16T06:02:58.65920616Z"
->>>>>>> 0881062 (charts: bump Longhorn to v1.13.1)
+digest: sha256:246a0092cf1d4a37d11839a6767e4f45cbc3b6d21c19abfebd7c4c2b40e6d666
+generated: "2026-12-17T02:59:25.747251906Z"
