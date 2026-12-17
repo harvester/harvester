@@ -44,7 +44,16 @@ func newTestLonghornNode(allowScheduling bool, readyStatus lhv1beta2.ConditionSt
 
 func newTestMarkedLonghornNode(allowScheduling bool, readyStatus lhv1beta2.ConditionStatus, readyReason string) *lhv1beta2.Node {
 	lhNode := newTestLonghornNode(allowScheduling, readyStatus, readyReason)
-	lhNode.Annotations = map[string]string{longhornNodeSchedulingDisabledAnnotation: "true"}
+	lhNode.Generation = 2
+	lhNode.Annotations = map[string]string{longhornNodeSchedulingDisabledAnnotation: "2"}
+	return lhNode
+}
+
+// newTestOverriddenLonghornNode returns a node on which the controller disabled scheduling and an
+// administrator then enabled and disabled it again: the spec is the same, but the generation is higher.
+func newTestOverriddenLonghornNode() *lhv1beta2.Node {
+	lhNode := newTestMarkedLonghornNode(false, lhv1beta2.ConditionStatusTrue, "")
+	lhNode.Generation = 4
 	return lhNode
 }
 
@@ -164,6 +173,13 @@ func TestLonghornNodeCleanup(t *testing.T) {
 			lhNode:            newTestLonghornNode(false, lhv1beta2.ConditionStatusTrue, ""),
 			kubernetesNode:    newTestKubernetesNode(),
 			wantAllowSchedule: false,
+		},
+		{
+			name:              "scheduling enabled and disabled again by an administrator stays disabled when the host joins again",
+			lhNode:            newTestOverriddenLonghornNode(),
+			kubernetesNode:    newTestKubernetesNode(),
+			wantAllowSchedule: false,
+			wantMarked:        true, // the outdated marker is ignored
 		},
 		{
 			name:              "marked node is not touched while Longhorn has not reported the Kubernetes node gone",

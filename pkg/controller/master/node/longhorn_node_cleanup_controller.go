@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	lhv1beta2 "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
@@ -22,6 +23,10 @@ const (
 	// longhornNodeSchedulingDisabledAnnotation marks a Longhorn node on which this controller disabled
 	// scheduling, so that scheduling is enabled again if the host joins again before the Longhorn node
 	// is deleted. Scheduling that an administrator disabled is never enabled.
+	// The value is the metadata.generation that the Longhorn node has after this controller disabled
+	// scheduling. Longhorn's CRD has a status subresource, so every later change of the spec by anyone
+	// else raises the generation, and the marker no longer matches: the administrator owns the
+	// scheduling state from then on, even if the administrator set the same value again.
 	longhornNodeSchedulingDisabledAnnotation = "harvesterhci.io/longhorn-node-cleanup-disabled-scheduling"
 )
 
@@ -81,7 +86,7 @@ func (h *longhornNodeCleanupHandler) OnLonghornNodeChanged(_ string, lhNode *lhv
 	}
 
 	gone := isKubernetesNodeGone(lhNode)
-	disabledByUs := lhNode.Annotations[longhornNodeSchedulingDisabledAnnotation] == "true"
+	disabledByUs := isSchedulingDisabledByUs(lhNode)
 	if !gone && !disabledByUs {
 		return lhNode, nil
 	}
@@ -171,15 +176,24 @@ func disableLonghornNodeSchedulingForRemoval(lhNodes longhornNodeWriter, nodeNam
 	return nil
 }
 
+// isSchedulingDisabledByUs returns true if scheduling is disabled and the spec of the Longhorn node
+// was not changed since this controller disabled scheduling.
+func isSchedulingDisabledByUs(lhNode *lhv1beta2.Node) bool {
+	return !lhNode.Spec.AllowScheduling &&
+		lhNode.Annotations[longhornNodeSchedulingDisabledAnnotation] == strconv.FormatInt(lhNode.Generation, 10)
+}
+
 // markSchedulingDisabled returns a copy of the Longhorn node with scheduling disabled and the marker
 // that allows enabling scheduling again if the host joins again before the Longhorn node is deleted.
+// The update changes the spec, so the generation after the update is the current generation plus one.
+// The update fails with a conflict if the node changed after it was read, so the prediction holds.
 func markSchedulingDisabled(lhNode *lhv1beta2.Node) *lhv1beta2.Node {
 	toUpdate := lhNode.DeepCopy()
 	toUpdate.Spec.AllowScheduling = false
 	if toUpdate.Annotations == nil {
 		toUpdate.Annotations = map[string]string{}
 	}
-	toUpdate.Annotations[longhornNodeSchedulingDisabledAnnotation] = "true"
+	toUpdate.Annotations[longhornNodeSchedulingDisabledAnnotation] = strconv.FormatInt(lhNode.Generation+1, 10)
 	return toUpdate
 }
 
