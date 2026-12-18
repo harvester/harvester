@@ -232,6 +232,7 @@ func main() {
 					cdiv1.StorageProfile{},
 					cdiv1.VolumeImportSource{},
 					cdiv1.CDI{},
+					cdiv1.CDIConfig{},
 				},
 				GenerateTypes:   false,
 				GenerateClients: true,

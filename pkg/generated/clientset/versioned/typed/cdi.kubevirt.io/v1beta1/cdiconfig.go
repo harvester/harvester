@@ -39,8 +39,6 @@ type CDIConfigsGetter interface {
 type CDIConfigInterface interface {
 	Create(ctx context.Context, cDIConfig *corev1beta1.CDIConfig, opts v1.CreateOptions) (*corev1beta1.CDIConfig, error)
 	Update(ctx context.Context, cDIConfig *corev1beta1.CDIConfig, opts v1.UpdateOptions) (*corev1beta1.CDIConfig, error)
-	// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
-	UpdateStatus(ctx context.Context, cDIConfig *corev1beta1.CDIConfig, opts v1.UpdateOptions) (*corev1beta1.CDIConfig, error)
 	Delete(ctx context.Context, name string, opts v1.DeleteOptions) error
 	DeleteCollection(ctx context.Context, opts v1.DeleteOptions, listOpts v1.ListOptions) error
 	Get(ctx context.Context, name string, opts v1.GetOptions) (*corev1beta1.CDIConfig, error)
