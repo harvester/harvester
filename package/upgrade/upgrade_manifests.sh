@@ -1725,10 +1725,46 @@ annotate_management_cluster_provisioning_administrated() {
   kubectl annotate clusters.management.cattle.io local provisioning.cattle.io/administrated=true --overwrite
 }
 
+patch_harvester_managed_chart() {
+  local CHART_NAME="harvester"
+  local NAMESPACE="fleet-local" 
+
+  echo "removing any kubectl-edit managed objects"
+  kubectl get kubevirt kubevirt -n harvester-system -o json --show-managed-fields | \
+  jq 'del(.metadata.managedFields[] | select(.manager == "kubectl-edit"))' | \
+  kubectl replace -f -
+
+  # Check if a KubeVirt comparePatch already exists
+  EXISTS=$(kubectl get managedchart "$CHART_NAME" -n "$NAMESPACE" -o json | \
+  jq '[.spec.diff.comparePatches // [] | .[] | select(.kind == "KubeVirt" and .name == "kubevirt")] | length > 0')
+
+  if [ "$EXISTS" = "true" ]; then
+    echo "KubeVirt comparePatch already exists. Skipping."
+    return
+  fi
+
+  # apply managedchart patch to ignore feature gates and persistent reservation
+  local PATCH_OBJ='{
+    "apiVersion": "kubevirt.io/v1",
+    "kind": "KubeVirt",
+    "name": "kubevirt",
+    "jsonPointers": [
+      "/spec/configuration/developerConfiguration/featureGates",
+      "/spec/configuration/developerConfiguration/disabledFeatureGates",
+      "/spec/configuration/persistentReservationConfiguration/enabled"
+    ]
+  }'
+
+  echo "patch managedchart to ignore changes to featureGates, disabledFeatureGates and persistentReservationConfiguration"
+  kubectl patch managedchart "$CHART_NAME" -n "$NAMESPACE" --type='json' \
+    -p="[{\"op\": \"add\", \"path\": \"/spec/diff/comparePatches/-\", \"value\": $PATCH_OBJ}]"
+}
+
 wait_repo
 detect_repo
 detect_upgrade
 pre_upgrade_manifest
+patch_harvester_managed_chart
 preserve_overcommit_config
 pause_all_charts
 skip_restart_rancher_system_agent
