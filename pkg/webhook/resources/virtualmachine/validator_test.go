@@ -1,6 +1,7 @@
 package virtualmachine
 
 import (
+	"strings"
 	"testing"
 
 	cniv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -19,6 +20,7 @@ import (
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
 	"github.com/harvester/harvester/pkg/util"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
+	vmutil "github.com/harvester/harvester/pkg/util/virtualmachine"
 )
 
 func TestCheckMaintenanceModeStrategyIsValid(t *testing.T) {
@@ -2492,6 +2494,112 @@ func TestVmValidator_Update_VMStateStorageClass(t *testing.T) {
 			err := v.Update(fakeclients.NewFakeRequest("test-user"), tc.oldVM, tc.newVM)
 			if tc.expectError {
 				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestCheckAccessCredentials(t *testing.T) {
+	userPassword := func(secretName string) kubevirtv1.AccessCredential {
+		return kubevirtv1.AccessCredential{
+			UserPassword: &kubevirtv1.UserPasswordAccessCredential{
+				Source: kubevirtv1.UserPasswordAccessCredentialSource{
+					Secret: &kubevirtv1.AccessCredentialSecretSource{SecretName: secretName},
+				},
+				PropagationMethod: kubevirtv1.UserPasswordAccessCredentialPropagationMethod{
+					QemuGuestAgent: &kubevirtv1.QemuGuestAgentUserPasswordAccessCredentialPropagation{},
+				},
+			},
+		}
+	}
+	sshPublicKey := func(secretName string) kubevirtv1.AccessCredential {
+		return kubevirtv1.AccessCredential{
+			SSHPublicKey: &kubevirtv1.SSHPublicKeyAccessCredential{
+				Source: kubevirtv1.SSHPublicKeyAccessCredentialSource{
+					Secret: &kubevirtv1.AccessCredentialSecretSource{SecretName: secretName},
+				},
+			},
+		}
+	}
+	vmWith := func(credentials ...kubevirtv1.AccessCredential) *kubevirtv1.VirtualMachine {
+		return &kubevirtv1.VirtualMachine{
+			ObjectMeta: metav1.ObjectMeta{Name: "vm", Namespace: "default"},
+			Spec: kubevirtv1.VirtualMachineSpec{
+				Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+					Spec: kubevirtv1.VirtualMachineInstanceSpec{AccessCredentials: credentials},
+				},
+			},
+		}
+	}
+
+	maxName := strings.Repeat("a", vmutil.MaxAccessCredentialSecretNameLength)
+	// Secret name the UI generated for a Rancher node driver VM in the original report.
+	tooLongName := "ci-rke2-3master-3worker-worker-zone1-jl8t5-7d476-tdldj"
+
+	tests := []struct {
+		name        string
+		newVM       *kubevirtv1.VirtualMachine
+		oldVM       *kubevirtv1.VirtualMachine
+		expectError bool
+	}{
+		{
+			name:  "no access credentials",
+			newVM: vmWith(),
+		},
+		{
+			name:  "no template",
+			newVM: &kubevirtv1.VirtualMachine{},
+		},
+		{
+			name:  "short secret names",
+			newVM: vmWith(userPassword("vm-abcde"), sshPublicKey("vm-fghij")),
+		},
+		{
+			name:  "secret name at the limit",
+			newVM: vmWith(userPassword(maxName)),
+		},
+		{
+			name:        "user password secret name over the limit",
+			newVM:       vmWith(userPassword(maxName + "a")),
+			expectError: true,
+		},
+		{
+			name:        "ssh public key secret name over the limit",
+			newVM:       vmWith(sshPublicKey("vm-abcde"), sshPublicKey(tooLongName)),
+			expectError: true,
+		},
+		{
+			name:        "secret name with a dot",
+			newVM:       vmWith(userPassword("web.example-abcde")),
+			expectError: true,
+		},
+		{
+			name:        "update adds a credential with a long secret name",
+			oldVM:       vmWith(),
+			newVM:       vmWith(userPassword(tooLongName)),
+			expectError: true,
+		},
+		{
+			name:  "update keeps an existing long secret name",
+			oldVM: vmWith(userPassword(tooLongName)),
+			newVM: vmWith(userPassword(tooLongName)),
+		},
+		{
+			name:  "update replaces a long secret name with a short one",
+			oldVM: vmWith(userPassword(tooLongName)),
+			newVM: vmWith(userPassword("vm-abcde")),
+		},
+	}
+
+	validator := &vmValidator{}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validator.checkAccessCredentials(tc.newVM, tc.oldVM)
+			if tc.expectError {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), "access credential secret")
 			} else {
 				assert.NoError(t, err)
 			}

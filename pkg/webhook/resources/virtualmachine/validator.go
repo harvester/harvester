@@ -237,6 +237,10 @@ func (v *vmValidator) Create(request *types.Request, newObj runtime.Object) erro
 		return err
 	}
 
+	if err := v.checkAccessCredentials(vm, nil); err != nil {
+		return err
+	}
+
 	if err := v.checkAllVolumeClaimTemplateEntries(request, vm); err != nil {
 		return err
 	}
@@ -314,6 +318,10 @@ func (v *vmValidator) Update(request *types.Request, oldObj runtime.Object, newO
 	}
 
 	if err := v.checkMaintenanceModeStrategyIsValid(newVM, oldVM); err != nil {
+		return err
+	}
+
+	if err := v.checkAccessCredentials(newVM, oldVM); err != nil {
 		return err
 	}
 
@@ -833,6 +841,38 @@ func (v *vmValidator) checkVMBackup(vm *kubevirtv1.VirtualMachine) error {
 
 	if exist {
 		return werror.NewBadRequest(fmt.Sprintf("vm %s/%s has a backup in progress; wait for it to finish or delete it before stopping/restarting", vm.Namespace, vm.Name))
+	}
+
+	return nil
+}
+
+// checkAccessCredentials rejects access credentials whose Secret name is too
+// long, or otherwise invalid, for KubeVirt to mount it in the virt-launcher pod.
+func (v *vmValidator) checkAccessCredentials(newVM, oldVM *kubevirtv1.VirtualMachine) error {
+	if newVM.Spec.Template == nil {
+		return nil
+	}
+
+	credentials := newVM.Spec.Template.Spec.AccessCredentials
+	if oldVM != nil && oldVM.Spec.Template != nil &&
+		reflect.DeepEqual(oldVM.Spec.Template.Spec.AccessCredentials, credentials) {
+		return nil
+	}
+
+	for i, credential := range credentials {
+		secretName := vmutil.GetAccessCredentialSecretName(credential)
+		if secretName == "" {
+			continue
+		}
+
+		volumeName, errs := vmutil.ValidateAccessCredentialSecretName(secretName)
+		if len(errs) == 0 {
+			continue
+		}
+
+		message := fmt.Sprintf("access credential secret %q can't be used: the virtual machine would fail to start because the volume name %q is invalid: %s. Use a secret name of at most %d lowercase alphanumeric characters or '-'",
+			secretName, volumeName, strings.Join(errs, ", "), vmutil.MaxAccessCredentialSecretNameLength)
+		return werror.NewInvalidError(message, fmt.Sprintf("spec.template.spec.accessCredentials[%d]", i))
 	}
 
 	return nil
