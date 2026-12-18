@@ -71,6 +71,7 @@ func NewValidator(
 	settingCache ctlharvesterv1.SettingCache,
 	vmCache ctlkubevirtv1.VirtualMachineCache,
 	vmiCache ctlkubevirtv1.VirtualMachineInstanceCache,
+	kubevirtCache ctlkubevirtv1.KubeVirtCache,
 	endpointSliceCache ctldiscoveryv1.EndpointSliceCache,
 	scCache ctlstoragev1.StorageClassCache,
 	httpClient *http.Client,
@@ -88,6 +89,7 @@ func NewValidator(
 		svmbackupCache:     svmbackupCache,
 		vmCache:            vmCache,
 		vmiCache:           vmiCache,
+		kubevirtCache:      kubevirtCache,
 		endpointSliceCache: endpointSliceCache,
 		settingCache:       settingCache,
 		storageClassCache:  scCache,
@@ -110,6 +112,7 @@ type upgradeValidator struct {
 	svmbackupCache     ctlharvesterv1.ScheduleVMBackupCache
 	vmCache            ctlkubevirtv1.VirtualMachineCache
 	vmiCache           ctlkubevirtv1.VirtualMachineInstanceCache
+	kubevirtCache      ctlkubevirtv1.KubeVirtCache
 	endpointSliceCache ctldiscoveryv1.EndpointSliceCache
 	settingCache       ctlharvesterv1.SettingCache
 	storageClassCache  ctlstoragev1.StorageClassCache
@@ -693,7 +696,12 @@ func (v *upgradeValidator) checkNonLiveMigratableVMs() error {
 		return err
 	}
 
-	nonLiveMigratableVMNames, err := virtualmachineinstance.GetAllNonLiveMigratableVMINames(allVMIs, allNodes)
+	kubevirt, err := v.kubevirtCache.Get(util.HarvesterSystemNamespaceName, util.KubeVirtObjectName)
+	if err != nil {
+		return fmt.Errorf("failed to get KubeVirt %s/%s: %w", util.HarvesterSystemNamespaceName, util.KubeVirtObjectName, err)
+	}
+
+	nonLiveMigratableVMNames, err := virtualmachineinstance.GetAllNonLiveMigratableVMINames(allVMIs, allNodes, kubevirt.Spec.Configuration.EvictionStrategy)
 	if err != nil {
 		return err
 	}
