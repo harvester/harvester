@@ -39,6 +39,11 @@ on:
           required: false
           default: ""
           type: string
+        rwx_only:
+          description: "Run only the serial RWX resiliency suite"
+          required: false
+          default: false
+          type: boolean
         cdi_storage:
           description: "CDI test storage backend: lvm (default) or none"
           required: false
@@ -67,6 +72,16 @@ jobs:
         else
           echo "BUILDX_BUILD=false" >> "$GITHUB_ENV"
         fi
+
+    # Temporary integration for #12496 until native VLAN 1 support lands upstream.
+    - name: Apply the RWX host device patch from vlan1-changes
+      if: github.event.pull_request.number == 12496
+      env:
+        RWX_REVISION: 0048bca12b3290da1bfba256cad3a2d97c85f3c9
+      run: |
+        git fetch --no-tags --depth=2 https://github.com/rrajendran17/harvester-harvester.git "$RWX_REVISION"
+        git diff "$RWX_REVISION^" "$RWX_REVISION" | git apply --index
+        git diff --cached --stat
 
     # Build binaries
     - name: Run make build
@@ -120,6 +135,28 @@ jobs:
           [registry."${{ inputs.registry }}"]
             http = true
             insecure = true
+
+    - name: Check out the native VLAN 1 network controller
+      if: github.event.pull_request.number == 12496
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        repository: rrajendran17/network-controller-harvester
+        ref: 4a663a15d074c89c028f6279fc4bcfdfa07ed621 # fix/hnc-native-vlan1-on-bridge
+        path: network-controller
+        persist-credentials: false
+
+    - name: Build and push network controller and webhook
+      if: github.event.pull_request.number == 12496
+      working-directory: network-controller
+      env:
+        REPO: ${{ inputs.registry }}/rancher
+        TAG: ${{ inputs.build_version }}-${{ env.arch }}
+      run: |
+        make build
+        docker buildx build --push --platform "linux/$arch" -f package/Dockerfile \
+          -t "$REPO/harvester-network-controller:$TAG" .
+        docker buildx build --push --platform "linux/$arch" -f package/Dockerfile.webhook \
+          -t "$REPO/harvester-network-webhook:$TAG" .
 
     # rancher/harvester image
     - name: docker-publish-harvester
@@ -231,6 +268,7 @@ jobs:
         task op:test-cluster-ready
 
     - name: Patch Harvester images
+      id: harvester_images
       run: |
         cd "$HOME/harvester-dev"
 
@@ -246,6 +284,46 @@ jobs:
 
         echo "Patching Harvester images to use repo $repo with tag ${{ inputs.build_version}}-${{ env.arch }}"
         task op:harvester-patch-images -- $repo ${{inputs.build_version }}-${{ env.arch }}
+        echo "repo=$repo" >> "$GITHUB_OUTPUT"
+
+    - name: Patch network controller and webhook images
+      if: github.event.pull_request.number == 12496
+      env:
+        REPO: ${{ steps.harvester_images.outputs.repo }}
+        TAG: ${{ inputs.build_version }}-${{ env.arch }}
+      run: |
+        export KUBECONFIG="$HOME/harvester-dev/kubeconfig"
+        controller="$REPO/harvester-network-controller"
+        webhook="$REPO/harvester-network-webhook"
+        patch=$(jq -n --arg controller "$controller" --arg webhook "$webhook" --arg tag "$TAG" \
+          '{spec: {values: {"harvester-network-controller": {
+            image: {repository: $controller, tag: $tag},
+            webhook: {image: {repository: $webhook, tag: $tag}}
+          }}}}')
+        kubectl --request-timeout=30s -n fleet-local \
+          patch managedcharts.management.cattle.io harvester --type=merge -p "$patch"
+
+        # Fleet must apply the new template before rollout status can verify it.
+        wait_for_image() {
+          local resource="$1" image="$2"
+          echo "Waiting for $resource to use $image"
+          kubectl -n harvester-system wait "$resource" --timeout=600s \
+            --for="jsonpath={.spec.template.spec.containers[0].image}=$image"
+          kubectl -n harvester-system rollout status "$resource" --timeout=600s
+        }
+        wait_for_image daemonset/harvester-network-controller "$controller:$TAG"
+        wait_for_image deployment/harvester-network-controller-manager "$controller:$TAG"
+        wait_for_image deployment/harvester-network-webhook "$webhook:$TAG"
+
+        mkdir -p "${{ env.test_results_dir }}/rwx-resiliency"
+        kubectl --request-timeout=30s -n harvester-system get pods \
+          -l 'app.kubernetes.io/name in (harvester-network-controller,harvester-network-controller-manager,harvester-network-webhook)' \
+          -o json > "${{ env.test_results_dir }}/rwx-resiliency/network-controller-images.json"
+
+    - name: Set up Helm
+      uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+      with:
+        version: v3.20.0
 
     - name: Create temporary S3 backup target
       id: backup_target
@@ -261,10 +339,9 @@ jobs:
         TESTS_BRANCH: ${{ inputs.harvester_tests_branch }}
         TEST_TAGS: ${{ inputs.test_tags }}
         TEST_FILES: ${{ inputs.test_files }}
+        RWX_ONLY: ${{ inputs.rwx_only }}
         CDI_STORAGE_BACKEND: ${{ inputs.cdi_storage }}
       run: |
-        echo "Running E2E tests"
-
         git clone --depth 1 ${TESTS_BRANCH:+--branch "$TESTS_BRANCH"} "$TESTS_REPO" qa-tests
         git -C qa-tests log -1 --oneline
         cd qa-tests/harvester_robot_tests/
@@ -291,23 +368,24 @@ jobs:
         printf 'SSH_PRIVATE_KEY=%q\n' "$(cat -- "$node_key")" >> "$test_env"
         cat "$E2E_BACKUP_TARGET_ENV" >> "$test_env"
 
-        run_tests() {
-          local output="$1"; shift
-          # SSH reads the key from the environment; Robot must not log its value.
-          ./docker-run.sh --env "$test_env" \
-            --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" \
-            -- -p 8 -v SSH_PRIVATE_KEY:configured "$@"
-        }
+        export LAB_CONFIG="$HOME/harvester-dev/config.yaml"
+        export KUBECONFIG="$HOME/harvester-dev/kubeconfig"
+        export TEST_RESULTS_DIR="${{ env.test_results_dir }}/rwx-resiliency"
+        bash "$GITHUB_WORKSPACE/.github/scripts/prepare-rwx-e2e.sh" "$test_env"
 
-        # Keep going after a failure so every requested run reports results.
-        rc=0
-        run_tests "${{ env.test_results_dir }}" -i "$TEST_TAGS" || rc=$?
-        n=0
-        for f in $TEST_FILES; do
-          n=$((n + 1))
-          run_tests "${{ env.test_results_dir }}/extra-$n" -f "$f" || rc=$?
-        done
-        exit $rc
+        output="${{ env.test_results_dir }}"
+        if [ "$RWX_ONLY" = true ]; then
+          output="$TEST_RESULTS_DIR"
+          args=(-i rwx-resiliency)
+        else
+          args=(-p 8 -E -i "$TEST_TAGS")
+          for file in $TEST_FILES; do
+            args+=(-F "$file")
+          done
+        fi
+        # SSH reads the key from the environment; Robot must not log its value.
+        ./docker-run.sh --env "$test_env" --kubeconfig "$KUBECONFIG" --output "$output" \
+          -- -v SSH_PRIVATE_KEY:configured "${args[@]}"
 
     - name: Remove temporary S3 backup target
       if: ${{ always() && steps.backup_target.outcome != 'skipped' }}
@@ -322,7 +400,17 @@ jobs:
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: test_results_${{ github.run_number }}-${{ github.run_attempt }}
-        path: ${{ env.test_results_dir }}
+        path: |
+          ${{ env.test_results_dir }}
+          !${{ env.test_results_dir }}/rwx-resiliency/**
+        if-no-files-found: warn
+
+    - name: Upload RWX results
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: rwx_results_${{ github.run_number }}-${{ github.run_attempt }}
+        path: ${{ env.test_results_dir }}/rwx-resiliency
         if-no-files-found: warn
 
     # the next run replaces the cluster, keep what is needed to debug
