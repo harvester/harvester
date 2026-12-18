@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Defaults to the latest published master build; override IMAGE for a custom build.
+# Uses the deployed Harvester apiserver image; set IMAGE to override.
 # Example:
 #
-#   IMAGE=rancher/harvester:master-head \
 #   PVC_SIZE=1Gi \
 #   PAYLOAD_MIB=64 \
 #   KEEP=true \
@@ -27,7 +26,6 @@ NAMESPACE="${NAMESPACE:-longhorn-system}"
 # the smoke backup only connects and never initializes a repository.
 SECRET_NAME="${SECRET_NAME:-harvester-backup-target-secret}"
 BACKUP_TARGET_SETTING="${BACKUP_TARGET_SETTING:-backup-target}"
-IMAGE="${IMAGE:-rancher/harvester:master-head}"
 RESTIC_BUCKET="${RESTIC_BUCKET:-}"
 RESTIC_ENDPOINT="${RESTIC_ENDPOINT:-}"
 RESTIC_REGION="${RESTIC_REGION:-}"
@@ -56,6 +54,9 @@ for command in kubectl jq; do
 		exit 1
 	fi
 done
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+IMAGE="$(bash "$SCRIPT_DIR/harvester-image.sh")"
 
 BACKUP_TARGET_VALUE="$(kubectl get settings.harvesterhci.io "${BACKUP_TARGET_SETTING}" -o jsonpath='{.value}')"
 BACKUP_TARGET_TYPE="$(jq -er '.type' <<<"${BACKUP_TARGET_VALUE}")"
