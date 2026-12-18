@@ -722,59 +722,6 @@ set_nic_names_by_mac_address() {
   fi
 }
 
-# Installers before harvester/harvester#11837 wrote /etc/multipath/conf.d with
-# permissions 0644 into /oem/90_custom.yaml, and yip creates the missing parent
-# /etc/multipath with the same mode. qemu-pr-helper drops capabilities and then
-# can't read /etc/multipath/prkeys or the multipath configuration, so SCSI-3
-# persistent reservations fail.
-#
-# OEM files are applied in name order, and yip changes the mode of a directory
-# that already exists. The directories listed here, in a file that sorts after
-# 90_custom.yaml, therefore correct the modes at every boot.
-write_disable_lh_multipathd_oem() {
-  cat > ${HOST_DIR}/oem/99_disable_lh_multipathd.yaml << EOF
-name: "disable longhorn multipathing"
-stages:
-   initramfs:
-     - directories:
-       - path: "/etc/multipath"
-         permissions: 0755
-         owner: 0
-         group: 0
-       - path: "/etc/multipath/conf.d"
-         permissions: 0755
-         owner: 0
-         group: 0
-     - files:
-       - path: "/etc/multipath/conf.d/99-longhorn.conf"
-         content: YmxhY2tsaXN0IHsgCiAgZGV2aWNlIHsgCiAgICB2ZW5kb3IgIklFVCIgCiAgICBwcm9kdWN0ICJWSVJUVUFMLURJU0siCiAgfQp9Cg==
-         encoding: "base64"
-         permissions: 0644
-         owner: 0
-         group: 0
-       - path: /etc/systemd/system/multipathd.service
-         permissions: 420
-         owner: 0
-         group: 0
-         content: W1VuaXRdCkRlc2NyaXB0aW9uPURldmljZS1NYXBwZXIgTXVsdGlwYXRoIERldmljZSBDb250cm9sbGVyCkJlZm9yZT1sdm0yLWFjdGl2YXRpb24tZWFybHkuc2VydmljZQpCZWZvcmU9bG9jYWwtZnMtcHJlLnRhcmdldCBibGstYXZhaWxhYmlsaXR5LnNlcnZpY2Ugc2h1dGRvd24udGFyZ2V0CldhbnRzPXN5c3RlbWQtdWRldmQta2VybmVsLnNvY2tldCBtb2Rwcm9iZUBkbV9tdWx0aXBhdGguc2VydmljZQpBZnRlcj1zeXN0ZW1kLXVkZXZkLWtlcm5lbC5zb2NrZXQgbW9kcHJvYmVAZG1fbXVsdGlwYXRoLnNlcnZpY2UKQWZ0ZXI9bXVsdGlwYXRoZC5zb2NrZXQgc3lzdGVtZC1yZW1vdW50LWZzLnNlcnZpY2UKQmVmb3JlPWluaXRyZC1jbGVhbnVwLnNlcnZpY2UKRGVmYXVsdERlcGVuZGVuY2llcz1ubwpDb25mbGljdHM9c2h1dGRvd24udGFyZ2V0CkNvbmZsaWN0cz1pbml0cmQtY2xlYW51cC5zZXJ2aWNlCkNvbmRpdGlvbktlcm5lbENvbW1hbmRMaW5lPSFub21wYXRoCkNvbmRpdGlvblZpcnR1YWxpemF0aW9uPSFjb250YWluZXIKCltTZXJ2aWNlXQpUeXBlPW5vdGlmeQpOb3RpZnlBY2Nlc3M9bWFpbgpFeGVjU3RhcnQ9L3Vzci9zYmluL211bHRpcGF0aGQgLWQgLXMKRXhlY1JlbG9hZD0vdXNyL3NiaW4vbXVsdGlwYXRoZCByZWNvbmZpZ3VyZQpUYXNrc01heD1pbmZpbml0eQpMaW1pdFJUUFJJTz0xMApDUFVXZWlnaHQ9MTAwMAoKW0luc3RhbGxdCldhbnRlZEJ5PXN5c2luaXQudGFyZ2V0Cg==
-         encoding: base64
-         ownerstring: ""
-EOF
-}
-
-# Rewrite the OEM file, and fix the live directories now. The OEM file applies at the
-# next boot, and a node that skips the OS upgrade does not reboot.
-fix_multipath_permissions() {
-  write_disable_lh_multipathd_oem
-
-  local dir
-  for dir in "${HOST_DIR}/etc/multipath" "${HOST_DIR}/etc/multipath/conf.d"; do
-    if [ -d "$dir" ]; then
-      chmod 0755 "$dir"
-    fi
-  done
-}
-
 upgrade_os() {
   # The trap will be only effective from this point to the end of the execution
   trap clean_up_tmp_files EXIT
@@ -789,9 +736,6 @@ upgrade_os() {
     current_server_flavor=$(yq e '.serverFlavor // "community"' "$host_release_file")
   fi
   echo "Current server flavor: $current_server_flavor, repo server flavor: $REPO_SERVER_FLAVOR"
-
-  # Run before the skip check below, so nodes that skip the OS upgrade are fixed too.
-  fix_multipath_permissions
 
   if [ "$REPO_OS_PRETTY_NAME" = "$CURRENT_OS_VERSION" ] && [ "$REPO_SERVER_FLAVOR" = "$current_server_flavor" ]; then
     echo "Skip upgrading OS. The OS version is already \"$CURRENT_OS_VERSION\" ($current_server_flavor)."
@@ -890,6 +834,46 @@ EOF
     fi
   fi
 
+    # add cloud-init directive to disable multipathing for longhorn as default behaviour
+  cat > ${HOST_DIR}/oem/99_disable_lh_multipathd.yaml << EOF
+name: "disable longhorn multipathing"
+stages:
+   initramfs:
+     - directories:
+       - path: "/etc/multipath/conf.d"
+         permissions: 0755
+         owner: 0
+         group: 0
+     - files:
+       - path: "/etc/multipath/conf.d/99-longhorn.conf"
+         content: YmxhY2tsaXN0IHsgCiAgZGV2aWNlIHsgCiAgICB2ZW5kb3IgIklFVCIgCiAgICBwcm9kdWN0ICJWSVJUVUFMLURJU0siCiAgfQp9Cg==
+         encoding: "base64"
+         permissions: 0644
+         owner: 0
+         group: 0
+       - path: /etc/systemd/system/multipathd.service
+         permissions: 420
+         owner: 0
+         group: 0
+         content: W1VuaXRdCkRlc2NyaXB0aW9uPURldmljZS1NYXBwZXIgTXVsdGlwYXRoIERldmljZSBDb250cm9sbGVyCkJlZm9yZT1sdm0yLWFjdGl2YXRpb24tZWFybHkuc2VydmljZQpCZWZvcmU9bG9jYWwtZnMtcHJlLnRhcmdldCBibGstYXZhaWxhYmlsaXR5LnNlcnZpY2Ugc2h1dGRvd24udGFyZ2V0CldhbnRzPXN5c3RlbWQtdWRldmQta2VybmVsLnNvY2tldCBtb2Rwcm9iZUBkbV9tdWx0aXBhdGguc2VydmljZQpBZnRlcj1zeXN0ZW1kLXVkZXZkLWtlcm5lbC5zb2NrZXQgbW9kcHJvYmVAZG1fbXVsdGlwYXRoLnNlcnZpY2UKQWZ0ZXI9bXVsdGlwYXRoZC5zb2NrZXQgc3lzdGVtZC1yZW1vdW50LWZzLnNlcnZpY2UKQmVmb3JlPWluaXRyZC1jbGVhbnVwLnNlcnZpY2UKRGVmYXVsdERlcGVuZGVuY2llcz1ubwpDb25mbGljdHM9c2h1dGRvd24udGFyZ2V0CkNvbmZsaWN0cz1pbml0cmQtY2xlYW51cC5zZXJ2aWNlCkNvbmRpdGlvbktlcm5lbENvbW1hbmRMaW5lPSFub21wYXRoCkNvbmRpdGlvblZpcnR1YWxpemF0aW9uPSFjb250YWluZXIKCltTZXJ2aWNlXQpUeXBlPW5vdGlmeQpOb3RpZnlBY2Nlc3M9bWFpbgpFeGVjU3RhcnQ9L3Vzci9zYmluL211bHRpcGF0aGQgLWQgLXMKRXhlY1JlbG9hZD0vdXNyL3NiaW4vbXVsdGlwYXRoZCByZWNvbmZpZ3VyZQpUYXNrc01heD1pbmZpbml0eQpMaW1pdFJUUFJJTz0xMApDUFVXZWlnaHQ9MTAwMAoKW0luc3RhbGxdCldhbnRlZEJ5PXN5c2luaXQudGFyZ2V0Cg==
+         encoding: base64
+         ownerstring: ""
+   # Installers before #11837 wrote /etc/multipath/conf.d with mode 0644 into
+   # 90_custom.yaml. Steps from different OEM files in the same stage are not
+   # always ordered, so set the modes again in initramfs.after, which runs after
+   # every initramfs step. qemu-pr-helper needs to traverse both directories.
+   initramfs.after:
+     - name: "multipath directory permissions"
+       directories:
+       - path: "/etc/multipath"
+         permissions: 0755
+         owner: 0
+         group: 0
+       - path: "/etc/multipath/conf.d"
+         permissions: 0755
+         owner: 0
+         group: 0
+EOF
   # SLE Micro 5.5 uses /usr/lib/ssh/sftp-server
   # SL Micro 6.1 uses /usr/libexec/ssh/sftp-server
   if [ -e ${HOST_DIR}/etc/ssh/sshd_config.d/sftp.conf ]; then
