@@ -111,6 +111,10 @@ jobs:
           fi
           VALUE="$VALUE" yq e -i '.provider.libvirt.uri = strenv(VALUE)' config.yaml
 
+          # let the smoke test reset node1's bootstrap plan when install.sh's
+          # restorecon races containerd (harvester/harvester#12676)
+          yq e -i '.node_hacks.retry_failed_bootstrap_plan = true' config.yaml
+
           # stage the locally built artifacts into the artifacts server;
           # the air-gapped nodes fetch them over http from the admin network
           iso_dir="artifacts/isos/harvester-${VERSION}"
