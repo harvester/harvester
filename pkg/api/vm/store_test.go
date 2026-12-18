@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/rancher/apiserver/pkg/types"
@@ -17,10 +18,14 @@ import (
 type recordingStore struct {
 	types.Store
 	deletedIDs []string
+	deleteErr  error
 }
 
 func (s *recordingStore) Delete(_ *types.APIRequest, _ *types.APISchema, id string) (types.APIObject, error) {
 	s.deletedIDs = append(s.deletedIDs, id)
+	if s.deleteErr != nil {
+		return types.APIObject{}, s.deleteErr
+	}
 	return types.APIObject{ID: id}, nil
 }
 
@@ -170,6 +175,66 @@ func TestVMStoreDelete(t *testing.T) {
 			value, found := vm.Annotations[util.RemovedPVCsAnnotationKey]
 			assert.Equal(t, tc.expectAnnotationSet, found)
 			assert.Equal(t, tc.expectRemovedPVCs, value)
+		})
+	}
+}
+
+func TestVMStoreDeleteRejectedRestoresRemovedPVCs(t *testing.T) {
+	const (
+		namespace = "default"
+		vmName    = "vm1"
+	)
+
+	tests := []struct {
+		name            string
+		annotations     map[string]string
+		expectFound     bool
+		expectAnnotated string
+	}{
+		{
+			name: "annotation that did not exist is removed",
+		},
+		{
+			name:            "previous annotation value is kept",
+			annotations:     map[string]string{util.RemovedPVCsAnnotationKey: "disk1"},
+			expectFound:     true,
+			expectAnnotated: "disk1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := newTestVM(namespace, vmName, "disk1", "disk2")
+			for k, v := range tc.annotations {
+				vm.Annotations[k] = v
+			}
+			clientset := fake.NewSimpleClientset(vm,
+				newTestPVC(namespace, "disk1", nil), newTestPVC(namespace, "disk2", nil))
+
+			// The webhook rejects the delete, for example because delete protection was
+			// enabled after the store checked it.
+			inner := &recordingStore{deleteErr: errors.New("admission webhook denied the request")}
+			store := &vmStore{
+				Store:    inner,
+				vms:      fakeclients.VirtualMachineClient(clientset.KubevirtV1().VirtualMachines),
+				vmCache:  fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
+				pvcs:     fakeclients.PersistentVolumeClaimClient(clientset.CoreV1().PersistentVolumeClaims),
+				pvcCache: fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims),
+			}
+
+			req := &types.APIRequest{
+				Name:      vmName,
+				Namespace: namespace,
+				Query:     map[string][]string{"removedDisks": {"disk2"}},
+			}
+			_, err := store.Delete(req, nil, namespace+"/"+vmName)
+			assert.Error(t, err)
+
+			stored, err := clientset.KubevirtV1().VirtualMachines(namespace).Get(t.Context(), vmName, metav1.GetOptions{})
+			assert.NoError(t, err)
+			value, found := stored.Annotations[util.RemovedPVCsAnnotationKey]
+			assert.Equal(t, tc.expectFound, found)
+			assert.Equal(t, tc.expectAnnotated, value)
 		})
 	}
 }
