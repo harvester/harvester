@@ -148,8 +148,20 @@ func (h *nodeDownHandler) checkNodeReady(node *corev1.Node) error {
 		// check if both taints exist
 		hasKubevirtDrainTaint := getNodeTaint(node.Spec.Taints, virtconfig.NodeDrainTaintDefaultKey) != nil
 		hasOutOfServiceTaint := getNodeTaint(node.Spec.Taints, corev1.TaintNodeOutOfService) != nil
+
+		// if node has only the drain taint and no drain condition then wait for the period and
+		// create the condition, it is needed to calculate the node out of service timeout
+		if hasKubevirtDrainTaint && !hasOutOfServiceTaint && drainCondition == nil {
+			if requeueInterval := h.calculateRequeueInterval(cond, vmForceResetPolicy.Period); requeueInterval > 0 {
+				h.nodes.EnqueueAfter(node.Name, requeueInterval)
+				return nil
+			}
+			_, err := h.createOrUpdateNodeCondition(node, HarvesterNodeCondDrained, corev1.ConditionFalse, HarvesterNodeDrainedCondReasonDraining, HarvesterNodeDrainedCondMsg)
+			return err
+		}
+
 		if hasKubevirtDrainTaint && hasOutOfServiceTaint {
-			if drainCondition.Status == corev1.ConditionFalse {
+			if drainCondition == nil || drainCondition.Status == corev1.ConditionFalse {
 				_, err := h.createOrUpdateNodeCondition(node, HarvesterNodeCondDrained, corev1.ConditionTrue, HarvesterNodeDrainedCondReasonDrained, HarvesterNodeDrainedCondMsg)
 				return err
 			}
