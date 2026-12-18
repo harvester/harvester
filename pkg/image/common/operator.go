@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/rancher/norman/condition"
@@ -199,32 +200,43 @@ func (vmio *vmiOperator) GetStorageClassName(vmi *harvesterv1.VirtualMachineImag
 	if vmi.Spec.Backend == harvesterv1.VMIBackendCDI {
 		return vmi.Spec.TargetStorageClassName
 	}
+	if vmi.Spec.BackingImageName != "" {
+		return vmi.Spec.BackingImageName
+	}
 
-	restoreSCName, hasRestoreSCName := util.GetRestoreSCName(vmi)
 	scName := lhutil.AutoCorrectName(
 		fmt.Sprintf("lh-%s", vmio.GetUID(vmi)),
 		lhdatastore.NameMaximumLength,
 	)
-	legacySCName := fmt.Sprintf("longhorn-%s", vmi.Name)
 
-	if existingSCName := vmio.getSCByNames(restoreSCName, scName, legacySCName, vmi.Spec.BackingImageName); existingSCName != "" {
-		return existingSCName
+	if vmio.getSCByNames(scName) != "" {
+		return scName
 	}
 
-	if hasRestoreSCName {
-		// Fresh restores should keep the BI/SC names derived from spec.url.
+	legacySCName := fmt.Sprintf("longhorn-%s", vmi.Name)
+	if vmio.isOwnedLegacySC(vmi, legacySCName) {
+		return legacySCName
+	}
+
+	// Images restored before spec.backingImageName was set keep the
+	// StorageClass named from their backup URL.
+	if restoreSCName, ok := util.GetRestoreSCName(vmi); ok && vmio.getSCByNames(restoreSCName) != "" {
 		return restoreSCName
 	}
-
-	// if backingImageName is provided, then we return backingImageName
-	if vmi.Spec.BackingImageName != "" {
-		return vmi.Spec.BackingImageName
-	}
-	// If neither a storage class with the new naming nor with the old naming
-	// exists, then return the new name. This allows the GetStorageClassName
-	// method to be used to generate the name of the storage class to be used
-	// during creation.
 	return scName
+}
+
+// isOwnedLegacySC reports whether the legacy longhorn-<name> StorageClass
+// exists and points at one of this image's backing images. The legacy name
+// has no namespace, so a same-named image in another namespace must not use it.
+func (vmio *vmiOperator) isOwnedLegacySC(vmi *harvesterv1.VirtualMachineImage, scName string) bool {
+	sc, err := vmio.scCache.Get(scName)
+	if err != nil {
+		return false
+	}
+
+	biName := sc.Parameters[util.LonghornOptionBackingImageName]
+	return biName != "" && slices.Contains(util.BackingImageNameCandidates(vmi), biName)
 }
 
 func (vmio *vmiOperator) GetBackupTarget(vmi *harvesterv1.VirtualMachineImage) *harvesterv1.BackupTarget {

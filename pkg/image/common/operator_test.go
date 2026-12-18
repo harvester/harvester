@@ -67,6 +67,9 @@ func TestGetStorageClassName(t *testing.T) {
 						ObjectMeta: metav1.ObjectMeta{
 							Name: "longhorn-image-foobar",
 						},
+						Parameters: map[string]string{
+							"backingImage": "vmi-abcdefghi-jklmno-pqrstu-123456",
+						},
 					},
 				},
 				vmi: &harvesterv1.VirtualMachineImage{
@@ -80,6 +83,32 @@ func TestGetStorageClassName(t *testing.T) {
 				},
 			},
 			ex: output{name: "longhorn-image-foobar"},
+		},
+		{
+			desc: "Legacy SC of a same-named image is not used",
+			in: input{
+				storageclasses: []*storagev1.StorageClass{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "longhorn-image-foobar",
+						},
+						Parameters: map[string]string{
+							"backingImage": "vmi-11111111-2222-3333-4444-555555555555",
+						},
+					},
+				},
+				vmi: &harvesterv1.VirtualMachineImage{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "team-b",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
+					},
+					Spec: harvesterv1.VirtualMachineImageSpec{
+						Backend: harvesterv1.VMIBackendBackingImage,
+					},
+				},
+			},
+			ex: output{name: "lh-abcdefghi-jklmno-pqrstu-123456"},
 		},
 		{
 			desc: "StorageClass not found",
@@ -98,7 +127,7 @@ func TestGetStorageClassName(t *testing.T) {
 			ex: output{name: "lh-abcdefghi-jklmno-pqrstu-123456"},
 		},
 		{
-			desc: "Restore StorageClass from backingImage URL parameter when none exists",
+			desc: "Restore without an explicit name uses the current image UID",
 			in: input{
 				storageclasses: []*storagev1.StorageClass{},
 				vmi: &harvesterv1.VirtualMachineImage{
@@ -113,7 +142,7 @@ func TestGetStorageClassName(t *testing.T) {
 					},
 				},
 			},
-			ex: output{name: "lh-06791a48-8d0d-4895-999b-28296f0e1c10"},
+			ex: output{name: "lh-abcdefghi-jklmno-pqrstu-123456"},
 		},
 		{
 			desc: "Restore StorageClass uses existing legacy name",
@@ -122,6 +151,9 @@ func TestGetStorageClassName(t *testing.T) {
 					{
 						ObjectMeta: metav1.ObjectMeta{
 							Name: "longhorn-image-foobar",
+						},
+						Parameters: map[string]string{
+							"backingImage": "vmi-06791a48-8d0d-4895-999b-28296f0e1c10",
 						},
 					},
 				},
@@ -140,7 +172,7 @@ func TestGetStorageClassName(t *testing.T) {
 			ex: output{name: "longhorn-image-foobar"},
 		},
 		{
-			desc: "Restore StorageClass uses existing URL-derived name",
+			desc: "Restore without an explicit name uses an existing legacy SC",
 			in: input{
 				storageclasses: []*storagev1.StorageClass{
 					{
@@ -151,6 +183,33 @@ func TestGetStorageClassName(t *testing.T) {
 					{
 						ObjectMeta: metav1.ObjectMeta{
 							Name: "longhorn-image-foobar",
+						},
+						Parameters: map[string]string{
+							"backingImage": "vmi-06791a48-8d0d-4895-999b-28296f0e1c10",
+						},
+					},
+				},
+				vmi: &harvesterv1.VirtualMachineImage{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "image-foobar",
+						UID:  "abcdefghi-jklmno-pqrstu-123456",
+					},
+					Spec: harvesterv1.VirtualMachineImageSpec{
+						Backend:    harvesterv1.VMIBackendBackingImage,
+						SourceType: harvesterv1.VirtualMachineImageSourceTypeRestore,
+						URL:        "s3://mybucket@pcloud/?backingImage=vmi-06791a48-8d0d-4895-999b-28296f0e1c10",
+					},
+				},
+			},
+			ex: output{name: "longhorn-image-foobar"},
+		},
+		{
+			desc: "Restore without an explicit name keeps its URL-derived SC",
+			in: input{
+				storageclasses: []*storagev1.StorageClass{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "lh-06791a48-8d0d-4895-999b-28296f0e1c10",
 						},
 					},
 				},
@@ -186,7 +245,7 @@ func TestGetStorageClassName(t *testing.T) {
 			ex: output{name: "my-custom-storage-class"},
 		},
 		{
-			desc: "Skip custom storage class name override when old format sc is present",
+			desc: "Explicit name overrides an existing legacy SC",
 			in: input{
 				storageclasses: []*storagev1.StorageClass{
 					{
@@ -206,10 +265,10 @@ func TestGetStorageClassName(t *testing.T) {
 					},
 				},
 			},
-			ex: output{name: "longhorn-image-foobar"},
+			ex: output{name: "my-custom-storage-class"},
 		},
 		{
-			desc: "Skip custom storage class name override when new format sc is present",
+			desc: "Explicit name overrides an existing UID-derived SC",
 			in: input{
 				storageclasses: []*storagev1.StorageClass{
 					{
@@ -234,13 +293,10 @@ func TestGetStorageClassName(t *testing.T) {
 					},
 				},
 			},
-			ex: output{name: "lh-06791a48-8d0d-4895-999b-28296f0e1c10"},
+			ex: output{name: "my-custom-storage-class"},
 		},
 		{
-			// restore storageclass when override image name annotation was used during creation
-			// in this scenario backingimage will be named after override annotation and stored
-			// accordingly in backup target
-			desc: "Restore StorageClass uses existing URL-derived name when using custom storage class name override",
+			desc: "Restore without an explicit name ignores a custom name in the backup URL",
 			in: input{
 				storageclasses: []*storagev1.StorageClass{},
 				vmi: &harvesterv1.VirtualMachineImage{
@@ -255,7 +311,7 @@ func TestGetStorageClassName(t *testing.T) {
 					},
 				},
 			},
-			ex: output{name: "my-custom-storage-class"},
+			ex: output{name: "lh-abcdefghi-jklmno-pqrstu-123456"},
 		},
 	}
 
@@ -276,4 +332,30 @@ func TestGetStorageClassName(t *testing.T) {
 
 		assert.Equal(t, res.name, tc.ex.name, tc.desc)
 	}
+}
+
+func TestGetStorageClassNameExplicitRestore(t *testing.T) {
+	image := &harvesterv1.VirtualMachineImage{
+		ObjectMeta: metav1.ObjectMeta{Name: "image-restored", UID: "new-image-uid"},
+		Spec: harvesterv1.VirtualMachineImageSpec{
+			Backend:          harvesterv1.VMIBackendBackingImage,
+			SourceType:       harvesterv1.VirtualMachineImageSourceTypeRestore,
+			BackingImageName: "longhorn-image-original",
+			URL:              "s3://bucket?backingImage=vmi-original-uid",
+		},
+	}
+
+	t.Run("explicit name needs no cache lookup", func(t *testing.T) {
+		operator := &vmiOperator{}
+		assert.Equal(t, image.Spec.BackingImageName, operator.GetStorageClassName(image))
+	})
+	t.Run("explicit name overrides an existing URL-derived SC", func(t *testing.T) {
+		client := fake.NewSimpleClientset(&storagev1.StorageClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "lh-original-uid"},
+		})
+		operator := &vmiOperator{
+			scCache: fakeclients.StorageClassCache(client.StorageV1().StorageClasses),
+		}
+		assert.Equal(t, image.Spec.BackingImageName, operator.GetStorageClassName(image))
+	})
 }
