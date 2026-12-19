@@ -217,7 +217,7 @@ check_rancher_version() {
   fi
 
   echo "Rancher main image tag ${RANCHER_VERSION}"
-  check_image_tag ${fname} "rancher/rancher" ${RANCHER_VERSION}
+  check_image_tag ${fname} "rancher/rancher-server" ${RANCHER_VERSION}
 }
 
 check_rancher_images() {
@@ -225,10 +225,11 @@ check_rancher_images() {
   echo "File ${fname}"
 
   # must be paired ones
-  check_image_pair_tag ${fname} "rancher/rancher" ${fname} "rancher/rancher-agent"
+  check_image_pair_tag ${fname} "rancher/rancher-server" ${fname} "rancher/rancher-agent"
   check_image_pair_tag ${fname} "rancher/fleet" ${fname} "rancher/fleet-agent"
 
   # must be existing
+  check_image_tag ${fname} "rancher/rancher-assets"
   check_image_tag ${fname} "rancher/system-agent"
   check_image_tag ${fname} "rancher/system-upgrade-controller"
   check_image_tag ${fname} "rancher/turtles"

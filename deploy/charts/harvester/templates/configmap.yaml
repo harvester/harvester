@@ -95,6 +95,7 @@ data:
     - rke2-snapshot-controller
     - rke2-snapshot-controller-crd
     - rke2-snapshot-validation-webhook
+    - rke2-security-responder
     EOF
 
     # make sure we should not have any related label/taint on the node

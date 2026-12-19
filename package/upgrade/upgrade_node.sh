@@ -437,6 +437,16 @@ disable:
 - rke2-snapshot-controller-crd
 - rke2-snapshot-validation-webhook
 EOF
+
+  # RKE2 enables rke2-security-responder by default since v1.37.0. It reports
+  # cluster metadata to an external endpoint and advises to upgrade RKE2, which
+  # a Harvester user cannot do. On the first node of the cluster, the list
+  # rancherd wrote at installation (40-rancherd.yaml) replaces the one above,
+  # so append from a later file.
+  cat > "$HOST_DIR/etc/rancher/rke2/config.yaml.d/41-harvester-disable-charts.yaml" <<EOF
+disable+:
+- rke2-security-responder
+EOF
 }
 
 # host / is mounted under /host in the upgrade pod
