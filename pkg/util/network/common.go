@@ -9,7 +9,6 @@ import (
 const (
 	BridgeSuffix = "-br"
 	CNIVersion   = "0.3.1"
-	DefaultPVID  = 1
 	DefaultCNI   = "bridge"
 	DefaultIPAM  = "whereabouts"
 )
@@ -66,16 +65,15 @@ func CreateBridgeConfig(config Config) BridgeConfig {
 		CNIVersion:  CNIVersion,
 		Type:        DefaultCNI,
 		PromiscMode: true,
-		Vlan:        DefaultPVID,
 		IPAM: IPAMConfig{
 			Type: DefaultIPAM,
 		},
 	}
 	bridgeConfig.Bridge = config.ClusterNetwork + BridgeSuffix
 
-	if config.Vlan == 0 {
-		config.Vlan = DefaultPVID
-	}
+	// VLAN 0 is kept as is so the NAD stays an untagged network, as the user configured
+	// it. The bridge CNI leaves the port on the bridge's default PVID, which carries the
+	// traffic untagged just like an explicit VLAN 1.
 	bridgeConfig.Vlan = int(config.Vlan)
 
 	if config.RangeV6 != "" {
