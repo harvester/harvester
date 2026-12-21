@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Defaults to the latest published master build; override IMAGE for a custom build.
+# Uses the deployed Harvester apiserver image; set IMAGE to override.
 # Example:
 #
-#   IMAGE=rancher/harvester:master-head \
 #   PVC_SIZE=1Gi \
 #   PAYLOAD_MIB=64 \
 #   KEEP=true \
@@ -25,7 +24,6 @@ NAMESPACE="${NAMESPACE:-longhorn-system}"
 # for this target, including when overriding the target below.
 SECRET_NAME="${SECRET_NAME:-harvester-backup-target-secret}"
 BACKUP_TARGET_SETTING="${BACKUP_TARGET_SETTING:-backup-target}"
-IMAGE="${IMAGE:-rancher/harvester:master-head}"
 KOPIA_BUCKET="${KOPIA_BUCKET:-}"
 KOPIA_ENDPOINT="${KOPIA_ENDPOINT:-}"
 KOPIA_REGION="${KOPIA_REGION:-}"
@@ -65,6 +63,9 @@ for command in kubectl jq; do
 		exit 1
 	fi
 done
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+IMAGE="$(bash "$SCRIPT_DIR/harvester-image.sh")"
 
 for cache_value in \
 	"${KOPIA_CONTENT_CACHE_SIZE_MB}" \
