@@ -6,10 +6,11 @@ on:
     - release-*
     - v*
   pull_request:
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, labeled]
     paths:
       - '.github/workflows/e2e-tests.yml'
       - '.github/workflows/e2e-tests-factory.yml'
+      - '.github/actions/setup-harvester-dev/**'
       - 'cmd/**'
       - 'pkg/**'
       - 'vendor/**'
@@ -58,6 +59,16 @@ on:
 
 jobs:
   configure_input_vars:
+    # PRs labeled "ci/full-tests" always run, including when the label is
+    # added after the PR is opened. Otherwise, PRs from renovate[bot] are
+    # skipped. Adding any other label does not trigger a run. Skipping
+    # this job also skips the E2E tests that depend on it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'ci/full-tests') ||
+      (github.event.action != 'labeled' &&
+        (contains(github.event.pull_request.labels.*.name, 'ci/full-tests') ||
+          github.event.pull_request.user.login != 'renovate[bot]'))
     runs-on: ubuntu-latest
     outputs:
       sha_short: ${{ steps.set_vars.outputs.sha_short }}
@@ -84,7 +95,7 @@ jobs:
     #   E2E-Tests-Tags: <tag>, ...         run together with pr-baseline
     #   E2E-Tests-Files: tests/<path>, ... each runs after pr-baseline
     #   E2E-Tests-CDI-Storage: none       disable CDI storage setup (default: lvm)
-    - name: Resolve E2E tests settings
+    - name: Resolve E2E settings
       id: tests_src
       env:
         GH_TOKEN: ${{ github.token }}

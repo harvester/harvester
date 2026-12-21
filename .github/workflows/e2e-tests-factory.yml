@@ -50,7 +50,6 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/heads/v') && !startsWith(github.ref, 'refs/tags/v') }}
 jobs:
   build-push-images:
-    if: ${{ !(github.actor == 'renovate[bot]' && github.event_name == 'pull_request') }}
     name: Build and push images
     runs-on:
       group: e2e-ci
@@ -206,11 +205,15 @@ jobs:
 
         echo "test_results_dir=$(pwd)/e2e-results-${{ github.run_number }}-${{ github.run_attempt }}" >> "$GITHUB_ENV"
 
+    - name: Set up harvester-dev
+      uses: ./.github/actions/setup-harvester-dev
+
     - name: Create testing cluster
       run: |
         cd "$HOME/harvester-dev"
-        # in case the runner is restarted, start admin first
-        task op:admin-poweron
+        # the clone is fresh: build the networks, node domains and the admin
+        # node before restoring the nodes from the golden image
+        task admin-up
         ./scripts/golden-prepare.sh "${{ inputs.artifact_server_url }}/isos/golden" "$golden_target_branch"
       env:
         LIBVIRT_DEFAULT_URI: "qemu:///system"
@@ -248,6 +251,14 @@ jobs:
         echo "Patching Harvester images to use repo $repo with tag ${{ inputs.build_version}}-${{ env.arch }}"
         task op:harvester-patch-images -- $repo ${{inputs.build_version }}-${{ env.arch }}
 
+    - name: Create temporary S3 backup target
+      id: backup_target
+      timeout-minutes: 6
+      env:
+        S3_LOG_DIR: ${{ env.test_results_dir }}
+      run: |
+        task --dir "$HOME/harvester-dev" s3-up
+
     - name: Run tests
       env:
         TESTS_REPO: ${{ inputs.harvester_tests_repo }}
@@ -262,7 +273,11 @@ jobs:
         git -C qa-tests log -1 --oneline
         cd qa-tests/harvester_robot_tests/
 
-        cat > .env <<EOF
+        umask 077
+        # Older tests include the entire build context in their Docker image.
+        test_env=$(mktemp "$RUNNER_TEMP/harvester-e2e-env.XXXXXX")
+        trap 'rm -f "$test_env"' EXIT
+        cat > "$test_env" <<EOF
         HARVESTER_OPERATION_STRATEGY="crd"
         CDI_STORAGE_BACKEND="$CDI_STORAGE_BACKEND"
         HARVESTER_ENDPOINT="https://$(yq -e '.vip' "$HOME/harvester-dev/config.yaml")"
@@ -271,10 +286,21 @@ jobs:
 
         OPENSUSE_IMAGE_URL="${{ inputs.artifact_server_url }}/images/openSUSE-Leap-15.6.x86_64-NoCloud.qcow2"
         EOF
+        # Guest data checks use a Harvester node as their SSH jump host.
+        node_key=$(yq -e '.admin.private_key_path' "$HOME/harvester-dev/config.yaml")
+        if [[ "$node_key" != /* ]]; then
+          node_key="$HOME/harvester-dev/$node_key"
+        fi
+        test -s "$node_key"
+        printf 'SSH_PRIVATE_KEY=%q\n' "$(cat -- "$node_key")" >> "$test_env"
+        cat "$E2E_BACKUP_TARGET_ENV" >> "$test_env"
 
         run_tests() {
           local output="$1"; shift
-          ./docker-run.sh --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" -- -p 8 "$@"
+          # SSH reads the key from the environment; Robot must not log its value.
+          ./docker-run.sh --env "$test_env" \
+            --kubeconfig "$HOME/harvester-dev/kubeconfig" --output "$output" \
+            -- -p 8 -v SSH_PRIVATE_KEY:configured "$@"
         }
 
         # Keep going after a failure so every requested run reports results.
@@ -286,7 +312,15 @@ jobs:
           run_tests "${{ env.test_results_dir }}/extra-$n" -f "$f" || rc=$?
         done
         exit $rc
-    
+
+    - name: Remove temporary S3 backup target
+      if: ${{ always() && steps.backup_target.outcome != 'skipped' }}
+      timeout-minutes: 3
+      env:
+        S3_LOG_DIR: ${{ env.test_results_dir }}
+      run: |
+        task --dir "$HOME/harvester-dev" s3-down
+
     - name: Upload test results
       if: always()
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -294,3 +328,31 @@ jobs:
         name: test_results_${{ github.run_number }}-${{ github.run_attempt }}
         path: ${{ env.test_results_dir }}
         if-no-files-found: warn
+
+    # the next run replaces the cluster, keep what is needed to debug
+    - name: Collect support bundle and logs
+      if: failure()
+      continue-on-error: true
+      env:
+        LOGS_DIR: ${{ runner.temp }}/harvester-dev-logs
+      run: |
+        cd "$HOME/harvester-dev"
+        task op:debug-support-bundle -- "$LOGS_DIR"
+        # a tarball keeps file names upload-artifact rejects, such as
+        # virsh screenshot names with colons
+        tar -C "$(dirname "$LOGS_DIR")" -czf "$LOGS_DIR.tar.gz" "$(basename "$LOGS_DIR")"
+        {
+          echo "### Environment at failure"
+          echo '```'
+          cat "$LOGS_DIR/SUMMARY.txt"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload logs
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: harvester-dev-logs-${{ github.run_number }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/harvester-dev-logs.tar.gz
+        if-no-files-found: ignore
+        retention-days: 7

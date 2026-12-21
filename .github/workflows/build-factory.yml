@@ -27,9 +27,28 @@ jobs:
     strategy:
       matrix:
         arch: [x64, arm64]
+    env:
+      # Fixed cache mount ids, so they match the mounts list below.
+      MK_CI_REPO_ID: ci-${{ matrix.arch }}
     steps:
     - name: Checkout code
       uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+    # Restore the Go caches before the build. Branch pushes also save them
+    # at job end (the action's default); pull requests only restore, from
+    # their base branch. Release (tag) builds skip the cache.
+    - name: Go caches
+      if: ${{ github.ref_type != 'tag' }}
+      uses: harvester/harvester-actions/actions/buildkit-cache-mounts@7c7d0f0e4af9cc19fd7cd71769519e280db832c3 # main
+      with:
+        # A change to the Go version (Dockerfile), dependencies, or lint
+        # config starts a fresh cache.
+        key-prefix: harvester-go-v1-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Dockerfile', 'go.mod', 'go.sum', '.golangci.yaml') }}
+        # Must match the id= of the cache mounts in the Dockerfile.
+        mounts: |
+          harvester-go-mod-${{ env.MK_CI_REPO_ID }}
+          harvester-go-build-${{ env.MK_CI_REPO_ID }}
+          harvester-golangci-${{ env.MK_CI_REPO_ID }}
 
     - name: Set Build Environment Variables
       if: ${{ inputs.tag != '' }}
@@ -41,10 +60,10 @@ jobs:
     # Build binaries
     - name: Run make ci
       if: ${{ matrix.arch == 'x64' }}
-      run: make ci
+      run: make ci MK_REPO_ID="$MK_CI_REPO_ID"
     - name: Run make arm
       if: ${{ matrix.arch == 'arm64' }}
-      run: make arm
+      run: make arm MK_REPO_ID="$MK_CI_REPO_ID"
 
     - name: Upload binaries
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -292,6 +311,10 @@ jobs:
         parent: false
         destination: releases.rancher.com/harvester/${{ inputs.iso_folder }}
         predefinedAcl: publicRead
+        # The ISO, kernel, initrd and rootfs artifacts are already compressed. gzip content encoding (the action's
+        # default) only saves ~0.2% and makes GCS drop Content-Length and Range support, which breaks
+        # image size detection and resumable downloads of the ISO (harvester/harvester#12625).
+        gzip: false
         headers: |-
           cache-control: public,no-cache,proxy-revalidate
 
