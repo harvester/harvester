@@ -1,9 +1,9 @@
 package vm
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -18,12 +18,11 @@ import (
 	"k8s.io/client-go/util/retry"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
-	"github.com/harvester/harvester/pkg/generated/clientset/versioned/scheme"
 	ctlkubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
 	"github.com/harvester/harvester/pkg/util"
 )
 
-// cleanupBackoff paces the attempts of setRemovedPVCsAndDelete. It waits for controllers that act on a new
+// cleanupBackoff paces the attempts of setRemovedPVCs. It waits for controllers that act on a new
 // VM, so how long they take depends on the load of the cluster. retry.DefaultBackoff (10 ms start,
 // 310 ms in total) is too short for that.
 //   - Start at 100 ms and double: a controller that is quick is noticed early, a slow one is given
@@ -51,40 +50,26 @@ func (s *vmStore) Delete(request *types.APIRequest, _ *types.APISchema, id strin
 	removedDisks := request.Query["removedDisks"]
 	vmID := util.NamespacedName(request.Namespace, request.Name)
 
-	// The delete options are read from the query as Steve does, so that dryRun, propagationPolicy and
-	// gracePeriodSeconds keep working. Steve cannot take preconditions from the query, that is why the
-	// VM is not deleted by Steve's store, see setRemovedPVCsAndDelete.
-	opts := metav1.DeleteOptions{}
-	if err := scheme.ParameterCodec.DecodeParameters(request.Request.URL.Query(), kubevirtv1.SchemeGroupVersion, &opts); err != nil {
-		return types.APIObject{}, apierror.NewAPIError(validation.InvalidOption, fmt.Sprintf("Invalid options to delete VirtualMachine %s, %v", vmID, err))
-	}
-
-	// Set removed PVCs in annotations and delete the VM. VMController is in charge of the cleanup.
-	if err := s.setRemovedPVCsAndDelete(request, removedDisks, opts); err != nil {
+	// Set removed PVCs in annotations. VMController is in charge of the cleanup.
+	if err := s.setRemovedPVCs(request.Context(), request.Namespace, request.Name, removedDisks); err != nil {
 		if apierrors.IsNotFound(err) {
 			return types.APIObject{}, apierror.NewAPIError(validation.NotFound, fmt.Sprintf("VirtualMachine %s not found", vmID))
 		}
 		if errors.Is(err, errDeletionInProgress) {
-			return types.APIObject{}, apierror.NewAPIError(validation.Conflict, fmt.Sprintf("VirtualMachine %s is already being deleted, its volumes to remove cannot be selected anymore", vmID))
+			return types.APIObject{}, apierror.NewAPIError(validation.Conflict, fmt.Sprintf("VirtualMachine %s is already being deleted, its volumes cannot be cleaned up anymore", vmID))
 		}
 		if apierrors.IsConflict(err) || errors.Is(err, errCleanupFinalizerMissing) || errors.Is(err, errPVCNotFound) {
 			return types.APIObject{}, apierror.NewAPIError(validation.Conflict, fmt.Sprintf("VirtualMachine %s is not ready to be deleted yet, retry later", vmID))
 		}
-		if apierrors.IsForbidden(err) {
-			return types.APIObject{}, apierror.NewAPIError(validation.PermissionDenied, fmt.Sprintf("Not allowed to remove VirtualMachine %s, %v", vmID, err))
-		}
-		return types.APIObject{}, apierror.NewAPIError(validation.ServerError, fmt.Sprintf("Failed to remove VirtualMachine %s, %v", vmID, err))
+		return types.APIObject{}, apierror.NewAPIError(validation.ServerError, fmt.Sprintf("Failed to set removedPersistentVolumeClaims to virtualMachine %s, %v", vmID, err))
 	}
 
-	// Answer as Steve's delete does: the VM while its finalizers run, 204 once it is gone.
-	apiObj, err := s.Store.ByID(request, request.Schema, id)
-	if err != nil {
-		return types.APIObject{}, validation.ErrorCode{Status: http.StatusNoContent}
-	}
-	return apiObj, nil
+	// Let Steve handle impersonation, delete options, and the response (the VM while finalizers
+	// run, or 204 ErrorCode once it is gone).
+	return s.Store.Delete(request, request.Schema, id)
 }
 
-// setRemovedPVCsAndDelete reads the VM from the API server, not from the cache: in the first seconds after
+// setRemovedPVCs reads the VM from the API server, not from the cache: in the first seconds after
 // its creation the controllers keep changing the VM, so the cached copy is stale and the update
 // conflicts. The PVCs of removedDisks are resolved from the VM that is updated, in every attempt,
 // because the cleanup handler deletes every PVC of the annotation without looking at the VM again.
@@ -93,21 +78,9 @@ func (s *vmStore) Delete(request *types.APIRequest, _ *types.APISchema, id strin
 // the PVCs of a new VM too, so a PVC that does not exist yet is retried as well. The UID of the VM is
 // pinned: a VM of the same name that replaces it between two attempts is not the one of the request.
 // A VM that is being deleted already is not waited for: Wrangler adds no finalizer to it anymore. A
-// request that selects disks is answered with 409 if the finalizer is missing, or if an earlier request
-// selected other PVCs, whose cleanup may not have run yet. A repeated delete that selects no disks keeps
-// that selection and deletes again, as Steve's delete does.
+// repeated delete without removedDisks leaves its annotation as it is.
 // A request that is cancelled stops before the next read and before the write.
-//
-// The delete is part of the retry loop and is bound to the UID and resourceVersion that the update
-// returned. Two requests can select different disks of the same VM: without the preconditions the
-// second update could replace the selection between the update and the delete of the first request,
-// and the cleanup would then remove the disks of the second request while the first one reports
-// success. With them the delete of the first request fails with a conflict and the attempt starts
-// again, where it finds the new selection. Steve's store cannot do that, its delete takes no
-// preconditions, so the VM is deleted with the client that already writes the annotation. The access
-// to the delete is checked by the API handler before the store is called.
-func (s *vmStore) setRemovedPVCsAndDelete(request *types.APIRequest, removedDisks []string, opts metav1.DeleteOptions) error {
-	ctx, namespace, name := request.Context(), request.Namespace, request.Name
+func (s *vmStore) setRemovedPVCs(ctx context.Context, namespace, name string, removedDisks []string) error {
 	retriable := func(err error) bool {
 		return apierrors.IsConflict(err) || errors.Is(err, errCleanupFinalizerMissing) || errors.Is(err, errPVCNotFound)
 	}
@@ -126,6 +99,10 @@ func (s *vmStore) setRemovedPVCsAndDelete(request *types.APIRequest, removedDisk
 			return apierrors.NewNotFound(kubevirtv1.Resource("virtualmachines"), name)
 		}
 		uid = string(vm.UID)
+		if vm.DeletionTimestamp != nil && len(removedDisks) == 0 {
+			// Keep the selection of the earlier request, the cleanup may not have read it yet.
+			return nil
+		}
 
 		removedPVCs, err := s.getRemovedPVCs(vm, removedDisks)
 		if errors.Is(err, errPVCNotFound) && vm.DeletionTimestamp != nil {
@@ -135,37 +112,23 @@ func (s *vmStore) setRemovedPVCsAndDelete(request *types.APIRequest, removedDisk
 		if err != nil {
 			return err
 		}
-		hasFinalizer := util.ContainsFinalizer(vm, util.GetWranglerFinalizerName(util.VMCleanupPVCAndSnapshotControllerName))
-		selection := strings.Join(removedPVCs, ",")
-		updated, skipUpdate := vm, false
-		if vm.DeletionTimestamp != nil {
-			// An empty selection that is set is a choice too: keep the PVCs.
-			current, selected := vm.Annotations[util.RemovedPVCsAnnotationKey]
-			if (len(removedPVCs) > 0 && !hasFinalizer) || (selected && len(removedDisks) > 0 && current != selection) {
+		if len(removedPVCs) > 0 && !util.ContainsFinalizer(vm, util.GetWranglerFinalizerName(util.VMCleanupPVCAndSnapshotControllerName)) {
+			if vm.DeletionTimestamp != nil {
 				return errDeletionInProgress
 			}
-			// A repeated delete that selects nothing is idempotent as Steve's: it keeps the selection of
-			// the earlier request and only deletes the VM again.
-			skipUpdate = selected && len(removedDisks) == 0
-		} else if len(removedPVCs) > 0 && !hasFinalizer {
 			return errCleanupFinalizerMissing
 		}
 
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("the request is cancelled: %v", err)
 		}
-		if !skipUpdate {
-			vmCopy := vm.DeepCopy()
-			if vmCopy.Annotations == nil {
-				vmCopy.Annotations = map[string]string{}
-			}
-			vmCopy.Annotations[util.RemovedPVCsAnnotationKey] = selection
-			if updated, err = s.vms.Update(vmCopy); err != nil {
-				return err
-			}
+		vmCopy := vm.DeepCopy()
+		if vmCopy.Annotations == nil {
+			vmCopy.Annotations = map[string]string{}
 		}
-		opts.Preconditions = &metav1.Preconditions{UID: &updated.UID, ResourceVersion: &updated.ResourceVersion}
-		return s.vms.Delete(namespace, name, &opts)
+		vmCopy.Annotations[util.RemovedPVCsAnnotationKey] = strings.Join(removedPVCs, ",")
+		_, err = s.vms.Update(vmCopy)
+		return err
 	})
 }
 

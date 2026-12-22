@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"testing"
 	"time"
 
@@ -30,11 +29,16 @@ import (
 
 type recordingStore struct {
 	types.Store
-	byIDErr error
+	deletedIDs []string
+	deleteErr  error
 }
 
-func (s *recordingStore) ByID(_ *types.APIRequest, _ *types.APISchema, id string) (types.APIObject, error) {
-	return types.APIObject{ID: id}, s.byIDErr
+func (s *recordingStore) Delete(_ *types.APIRequest, _ *types.APISchema, id string) (types.APIObject, error) {
+	if s.deleteErr != nil {
+		return types.APIObject{}, s.deleteErr
+	}
+	s.deletedIDs = append(s.deletedIDs, id)
+	return types.APIObject{ID: id}, nil
 }
 
 func newTestVM(namespace, name string, claimNames ...string) *kubevirtv1.VirtualMachine {
@@ -99,39 +103,28 @@ func TestVMStoreDelete(t *testing.T) {
 	vmGVR := kubevirtv1.SchemeGroupVersion.WithResource("virtualmachines")
 
 	tests := []struct {
-		name                     string
-		vm                       *kubevirtv1.VirtualMachine
-		pvcs                     []*corev1.PersistentVolumeClaim
-		removedDisks             []string
-		expectErr                bool
-		expectDeleted            bool
-		expectRemovedPVCs        string
-		expectAnnotationSet      bool
-		expectErrStatus          int
-		updateConflicts          int
-		finalizerAtGet           int
-		pvcAtGet                 int
-		claimAfterConflict       string
-		uidAfterConflict         string
-		expectGets               int
-		expectKeptSelection      string
-		expectKeptEmpty          bool
-		expectNoSelection        bool
-		expectUID                string
-		cancelled                bool
-		terminatingAfterConflict string
-		goneAtGet                int
-		deleteErr                error
-		byIDErr                  error
-		rawQuery                 string
-		expectPropagation        metav1.DeletionPropagation
-		expectNoContent          bool
-		expectUpdates            int
-		// A concurrent request replaces the selection of the VM between the update and the delete of the
-		// request under test, and optionally wins the delete.
-		overwriteBeforeDelete string
-		overwriteTerminating  bool
-		expectDeletes         int
+		name                string
+		vm                  *kubevirtv1.VirtualMachine
+		pvcs                []*corev1.PersistentVolumeClaim
+		removedDisks        []string
+		expectErr           bool
+		expectDeleted       bool
+		expectRemovedPVCs   string
+		expectAnnotationSet bool
+		expectErrStatus     int
+		updateConflicts     int
+		finalizerAtGet      int
+		pvcAtGet            int
+		claimAfterConflict  string
+		uidAfterConflict    string
+		expectGets          int
+		expectNoSelection   bool
+		expectUID           string
+		cancelled           bool
+		goneAtGet           int
+		storeDeleteErr      error
+		expectNoContent     bool
+		expectUpdates       int
 	}{
 		{
 			name:            "vm not found",
@@ -244,86 +237,6 @@ func TestVMStoreDelete(t *testing.T) {
 			expectGets:      1,
 		},
 		{
-			name: "a VM that is being deleted keeps the selection of an earlier request",
-			vm: func() *kubevirtv1.VirtualMachine {
-				vm := newTestVM(namespace, vmName, "disk1", "disk2")
-				vm.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-				vm.Annotations[util.RemovedPVCsAnnotationKey] = "disk2"
-				return vm
-			}(),
-			pvcs: []*corev1.PersistentVolumeClaim{
-				newTestPVC(namespace, "disk1", nil),
-				newTestPVC(namespace, "disk2", nil),
-			},
-			removedDisks:        []string{"disk1"},
-			expectErr:           true,
-			expectErrStatus:     http.StatusConflict,
-			expectGets:          1,
-			expectKeptSelection: "disk2",
-		},
-		{
-			name: "a repeated delete without removedDisks of a VM that is being deleted keeps the selection",
-			vm: func() *kubevirtv1.VirtualMachine {
-				vm := newTestVM(namespace, vmName, "disk1", "disk2")
-				vm.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-				vm.Annotations[util.RemovedPVCsAnnotationKey] = "disk2"
-				return vm
-			}(),
-			pvcs: []*corev1.PersistentVolumeClaim{
-				newTestPVC(namespace, "disk1", nil),
-				newTestPVC(namespace, "disk2", nil),
-			},
-			expectDeleted:       true,
-			expectAnnotationSet: true,
-			expectRemovedPVCs:   "disk2",
-			expectUpdates:       0,
-		},
-		{
-			name: "a request that loses the race against the delete of another request keeps its selection",
-			vm:   newTestVM(namespace, vmName, "disk1", "disk2"),
-			pvcs: []*corev1.PersistentVolumeClaim{
-				newTestPVC(namespace, "disk1", nil),
-				newTestPVC(namespace, "disk2", nil),
-			},
-			removedDisks:             []string{"disk1"},
-			updateConflicts:          1,
-			terminatingAfterConflict: "disk2",
-			expectErr:                true,
-			expectErrStatus:          http.StatusConflict,
-			expectKeptSelection:      "disk2",
-		},
-		{
-			name: "a concurrent request that replaces the selection before the delete makes the delete conflict and start again",
-			vm:   newTestVM(namespace, vmName, "disk1", "disk2"),
-			pvcs: []*corev1.PersistentVolumeClaim{
-				newTestPVC(namespace, "disk1", nil),
-				newTestPVC(namespace, "disk2", nil),
-			},
-			removedDisks:          []string{"disk1"},
-			overwriteBeforeDelete: "disk2",
-			expectDeletes:         2,
-			expectUpdates:         2,
-			expectDeleted:         true,
-			expectAnnotationSet:   true,
-			expectRemovedPVCs:     "disk1",
-		},
-		{
-			name: "a concurrent request that replaces the selection and wins the delete is not overwritten",
-			vm:   newTestVM(namespace, vmName, "disk1", "disk2"),
-			pvcs: []*corev1.PersistentVolumeClaim{
-				newTestPVC(namespace, "disk1", nil),
-				newTestPVC(namespace, "disk2", nil),
-			},
-			removedDisks:          []string{"disk1"},
-			overwriteBeforeDelete: "disk2",
-			overwriteTerminating:  true,
-			expectDeletes:         1,
-			expectUpdates:         1,
-			expectErr:             true,
-			expectErrStatus:       http.StatusConflict,
-			expectKeptSelection:   "disk2",
-		},
-		{
 			name: "a VM that is being deleted with the cleanup finalizer is deleted with its volumes",
 			vm: func() *kubevirtv1.VirtualMachine {
 				vm := newTestVM(namespace, vmName, "disk1")
@@ -339,72 +252,42 @@ func TestVMStoreDelete(t *testing.T) {
 			expectRemovedPVCs:   "disk1",
 		},
 		{
-			name: "a VM that is gone after the delete is a success",
+			name: "a repeated delete without removedDisks of a VM that is being deleted keeps the selection",
+			vm: func() *kubevirtv1.VirtualMachine {
+				vm := newTestVM(namespace, vmName, "disk1")
+				vm.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				vm.Annotations[util.RemovedPVCsAnnotationKey] = "disk1"
+				return vm
+			}(),
+			pvcs: []*corev1.PersistentVolumeClaim{
+				newTestPVC(namespace, "disk1", nil),
+			},
+			expectDeleted:       true,
+			expectAnnotationSet: true,
+			expectRemovedPVCs:   "disk1",
+		},
+		{
+			name: "a VM that is gone after Steve's delete passes 204 through",
 			vm:   newTestVM(namespace, vmName, "disk1"),
 			pvcs: []*corev1.PersistentVolumeClaim{
 				newTestPVC(namespace, "disk1", nil),
 			},
 			removedDisks:        []string{"disk1"},
-			byIDErr:             apierrors.NewNotFound(schema.GroupResource{Resource: "virtualmachines"}, vmName),
+			storeDeleteErr:      validation.ErrorCode{Status: http.StatusNoContent},
 			expectNoContent:     true,
-			expectDeleted:       true,
 			expectAnnotationSet: true,
 			expectRemovedPVCs:   "disk1",
 		},
 		{
-			name: "the options of the delete are taken from the query",
-			vm:   newTestVM(namespace, vmName, "disk1"),
-			pvcs: []*corev1.PersistentVolumeClaim{
-				newTestPVC(namespace, "disk1", nil),
-			},
-			removedDisks:        []string{"disk1"},
-			rawQuery:            "propagationPolicy=Foreground",
-			expectPropagation:   metav1.DeletePropagationForeground,
-			expectDeleted:       true,
-			expectAnnotationSet: true,
-			expectRemovedPVCs:   "disk1",
-		},
-		{
-			name:              "invalid options of the delete are rejected",
-			vm:                newTestVM(namespace, vmName, "disk1"),
-			removedDisks:      []string{"disk1"},
-			rawQuery:          "gracePeriodSeconds=soon",
-			expectErr:         true,
-			expectErrStatus:   http.StatusUnprocessableEntity,
-			expectNoSelection: true,
-		},
-		{
-			name: "a delete that is forbidden answers 403",
+			name: "an error from Steve's delete is passed through",
 			vm:   newTestVM(namespace, vmName, "disk1"),
 			pvcs: []*corev1.PersistentVolumeClaim{
 				newTestPVC(namespace, "disk1", nil),
 			},
 			removedDisks:    []string{"disk1"},
-			deleteErr:       apierrors.NewForbidden(schema.GroupResource{Resource: "virtualmachines"}, vmName, errors.New("no")),
+			storeDeleteErr:  apierror.NewAPIError(validation.PermissionDenied, "forbidden"),
 			expectErr:       true,
 			expectErrStatus: http.StatusForbidden,
-		},
-		{
-			name: "other errors of the delete fail the request",
-			vm:   newTestVM(namespace, vmName, "disk1"),
-			pvcs: []*corev1.PersistentVolumeClaim{
-				newTestPVC(namespace, "disk1", nil),
-			},
-			removedDisks:    []string{"disk1"},
-			deleteErr:       errors.New("boom"),
-			expectErr:       true,
-			expectErrStatus: http.StatusInternalServerError,
-		},
-		{
-			name: "a VM that is gone before the delete is not found",
-			vm:   newTestVM(namespace, vmName, "disk1"),
-			pvcs: []*corev1.PersistentVolumeClaim{
-				newTestPVC(namespace, "disk1", nil),
-			},
-			removedDisks:    []string{"disk1"},
-			deleteErr:       apierrors.NewNotFound(schema.GroupResource{Resource: "virtualmachines"}, vmName),
-			expectErr:       true,
-			expectErrStatus: http.StatusNotFound,
 		},
 		{
 			name: "golden image PVC is skipped",
@@ -436,23 +319,6 @@ func TestVMStoreDelete(t *testing.T) {
 			expectErr:       true,
 			expectErrStatus: http.StatusConflict,
 			expectGets:      1,
-		},
-		{
-			name: "a VM that is being deleted keeps the empty selection of an earlier request",
-			vm: func() *kubevirtv1.VirtualMachine {
-				vm := newTestVM(namespace, vmName, "disk1")
-				vm.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-				vm.Annotations[util.RemovedPVCsAnnotationKey] = ""
-				return vm
-			}(),
-			pvcs: []*corev1.PersistentVolumeClaim{
-				newTestPVC(namespace, "disk1", nil),
-			},
-			removedDisks:    []string{"disk1"},
-			expectErr:       true,
-			expectErrStatus: http.StatusConflict,
-			expectGets:      1,
-			expectKeptEmpty: true,
 		},
 		{
 			name: "a cancelled request reads and writes nothing",
@@ -525,12 +391,6 @@ func TestVMStoreDelete(t *testing.T) {
 						vm.UID = k8stypes.UID(tc.uidAfterConflict)
 						assert.NoError(t, clientset.Tracker().Update(vmGVR, vm, namespace))
 					}
-					if tc.terminatingAfterConflict != "" {
-						vm := tc.vm.DeepCopy()
-						vm.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-						vm.Annotations[util.RemovedPVCsAnnotationKey] = tc.terminatingAfterConflict
-						assert.NoError(t, clientset.Tracker().Update(vmGVR, vm, namespace))
-					}
 					if tc.claimAfterConflict != "" {
 						vm := tc.vm.DeepCopy()
 						vm.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = tc.claimAfterConflict
@@ -538,39 +398,7 @@ func TestVMStoreDelete(t *testing.T) {
 					}
 					return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "virtualmachines"}, vmName, errors.New("stale"))
 				}
-				// The tracker keeps no resourceVersion, bump it as the API server does.
-				vm := action.(k8stesting.UpdateAction).GetObject().(*kubevirtv1.VirtualMachine).DeepCopy()
-				vm.ResourceVersion = strconv.Itoa(updates)
-				return true, vm, clientset.Tracker().Update(vmGVR, vm, namespace)
-			})
-			// The tracker ignores the preconditions of a delete, apply them as the API server does.
-			var deletes []metav1.DeleteOptions
-			clientset.PrependReactor("delete", "virtualmachines", func(action k8stesting.Action) (bool, runtime.Object, error) {
-				opts := action.(k8stesting.DeleteActionImpl).DeleteOptions
-				deletes = append(deletes, opts)
-				if tc.overwriteBeforeDelete != "" && len(deletes) == 1 {
-					obj, err := clientset.Tracker().Get(vmGVR, namespace, vmName)
-					assert.NoError(t, err)
-					other := obj.(*kubevirtv1.VirtualMachine).DeepCopy()
-					other.Annotations[util.RemovedPVCsAnnotationKey] = tc.overwriteBeforeDelete
-					other.ResourceVersion = "other-writer"
-					if tc.overwriteTerminating {
-						other.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-					}
-					assert.NoError(t, clientset.Tracker().Update(vmGVR, other, namespace))
-				}
-				if tc.deleteErr != nil {
-					return true, nil, tc.deleteErr
-				}
-				obj, err := clientset.Tracker().Get(vmGVR, namespace, vmName)
-				if err != nil {
-					return true, nil, err
-				}
-				vm := obj.(*kubevirtv1.VirtualMachine)
-				if opts.Preconditions == nil || *opts.Preconditions.UID != vm.UID || *opts.Preconditions.ResourceVersion != vm.ResourceVersion {
-					return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "virtualmachines"}, vmName, errors.New("precondition failed"))
-				}
-				return true, nil, nil
+				return false, nil, nil
 			})
 			gets := 0
 			clientset.PrependReactor("get", "virtualmachines", func(_ k8stesting.Action) (bool, runtime.Object, error) {
@@ -589,7 +417,7 @@ func TestVMStoreDelete(t *testing.T) {
 				return false, nil, nil
 			})
 
-			inner := &recordingStore{byIDErr: tc.byIDErr}
+			inner := &recordingStore{deleteErr: tc.storeDeleteErr}
 			store := &vmStore{
 				Store:    inner,
 				vms:      fakeclients.VirtualMachineClient(clientset.KubevirtV1().VirtualMachines),
@@ -606,7 +434,7 @@ func TestVMStoreDelete(t *testing.T) {
 				Name:      vmName,
 				Namespace: namespace,
 				Query:     map[string][]string{"removedDisks": tc.removedDisks},
-				Request:   httptest.NewRequest(http.MethodDelete, "/?"+tc.rawQuery, nil).WithContext(ctx),
+				Request:   httptest.NewRequest(http.MethodDelete, "/", nil).WithContext(ctx),
 			}
 			_, err := store.Delete(req, nil, util.NamespacedName(namespace, vmName))
 
@@ -618,13 +446,7 @@ func TestVMStoreDelete(t *testing.T) {
 						assert.Equal(t, tc.expectErrStatus, apiErr.Code.Status)
 					}
 				}
-				if tc.expectDeletes != 0 {
-					assert.Len(t, deletes, tc.expectDeletes)
-				} else if tc.deleteErr == nil {
-					assert.Empty(t, deletes)
-				} else {
-					assert.Len(t, deletes, 1)
-				}
+				assert.Empty(t, inner.deletedIDs)
 				if tc.expectGets != 0 {
 					assert.Equal(t, tc.expectGets, gets)
 				}
@@ -639,14 +461,7 @@ func TestVMStoreDelete(t *testing.T) {
 				}
 				vm, getErr := clientset.KubevirtV1().VirtualMachines(namespace).Get(t.Context(), vmName, metav1.GetOptions{})
 				assert.NoError(t, getErr)
-				selection, found := vm.Annotations[util.RemovedPVCsAnnotationKey]
-				if tc.expectKeptSelection != "" {
-					assert.Equal(t, tc.expectKeptSelection, selection)
-				}
-				if tc.expectKeptEmpty {
-					assert.True(t, found)
-					assert.Empty(t, selection)
-				}
+				_, found := vm.Annotations[util.RemovedPVCsAnnotationKey]
 				if tc.expectNoSelection {
 					assert.False(t, found)
 				}
@@ -663,22 +478,12 @@ func TestVMStoreDelete(t *testing.T) {
 			if tc.expectUpdates != 0 {
 				assert.Equal(t, tc.expectUpdates, updates)
 			}
+			if tc.expectDeleted {
+				assert.Equal(t, []string{util.NamespacedName(namespace, vmName)}, inner.deletedIDs)
+			}
 
 			vm, err := clientset.KubevirtV1().VirtualMachines(namespace).Get(t.Context(), vmName, metav1.GetOptions{})
 			assert.NoError(t, err)
-			wantDeletes := max(tc.expectDeletes, 1)
-			if tc.expectDeleted && assert.Len(t, deletes, wantDeletes) {
-				// The delete that succeeded is bound to the VM as it was updated last.
-				last := deletes[wantDeletes-1]
-				assert.Equal(t, vm.UID, *last.Preconditions.UID)
-				assert.Equal(t, vm.ResourceVersion, *last.Preconditions.ResourceVersion)
-				if wantDeletes > 1 {
-					assert.NotEqual(t, *deletes[0].Preconditions.ResourceVersion, *last.Preconditions.ResourceVersion)
-				}
-				if tc.expectPropagation != "" {
-					assert.Equal(t, tc.expectPropagation, *last.PropagationPolicy)
-				}
-			}
 			value, found := vm.Annotations[util.RemovedPVCsAnnotationKey]
 			assert.Equal(t, tc.expectAnnotationSet, found)
 			assert.Equal(t, tc.expectRemovedPVCs, value)
