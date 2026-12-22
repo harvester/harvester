@@ -60,6 +60,7 @@ var (
 	LonghornV2DataEngineEnabled            = NewSetting(LonghornV2DataEngineSettingName, "false")
 	LonghornV2DataEngineHugepageEnabled    = NewSetting(LonghornV2DataEngineHugepageSettingName, "true")
 	LonghornV2DataEngineMemorySize         = NewSetting(LonghornV2DataEngineMemorySizeSettingName, "2048")
+	LonghornV2DataEngineInterruptMode      = NewSetting(LonghornV2DataEngineInterruptModeSettingName, "true")
 	LHIMResources                          = NewSetting(LHIMResourcesSettingName, `{"cpu":{}}`)
 	AdditionalGuestMemoryOverheadRatio     = NewSetting(AdditionalGuestMemoryOverheadRatioName, AdditionalGuestMemoryOverheadRatioDefault)
 	RancherCluster                         = NewSetting(RancherClusterSettingName, "{}")
@@ -113,6 +114,7 @@ const (
 	LonghornV2DataEngineSettingName                   = "longhorn-v2-data-engine-enabled"
 	LonghornV2DataEngineHugepageSettingName           = "longhorn-v2-data-engine-hugepage-enabled"
 	LonghornV2DataEngineMemorySizeSettingName         = "longhorn-v2-data-engine-memory-size"
+	LonghornV2DataEngineInterruptModeSettingName      = "longhorn-v2-data-engine-interrupt-mode-enabled"
 	LHIMResourcesSettingName                          = "instance-manager-resources"
 	LogLevelSettingName                               = "log-level"
 	AdditionalGuestMemoryOverheadRatioName            = "additional-guest-memory-overhead-ratio"
