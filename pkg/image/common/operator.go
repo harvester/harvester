@@ -200,10 +200,14 @@ func (vmio *vmiOperator) GetStorageClassName(vmi *harvesterv1.VirtualMachineImag
 	if vmi.Spec.Backend == harvesterv1.VMIBackendCDI {
 		return vmi.Spec.TargetStorageClassName
 	}
+	// A restored image gets a new UID. Use the original PVC's StorageClass
+	// name when the backup controller supplies it via spec.backingImageName.
 	if vmi.Spec.BackingImageName != "" {
 		return vmi.Spec.BackingImageName
 	}
 
+	// New StorageClasses use lh-<UID>. If that class is missing, check older
+	// names before deciding which class to create or delete.
 	scName := lhutil.AutoCorrectName(
 		fmt.Sprintf("lh-%s", vmio.GetUID(vmi)),
 		lhdatastore.NameMaximumLength,
@@ -218,8 +222,8 @@ func (vmio *vmiOperator) GetStorageClassName(vmi *harvesterv1.VirtualMachineImag
 		return legacySCName
 	}
 
-	// Images restored before spec.backingImageName was set keep the
-	// StorageClass named from their backup URL.
+	// Older restores derived the StorageClass name from the backup URL.
+	// Reuse that name only if the class already exists.
 	if restoreSCName, ok := util.GetRestoreSCName(vmi); ok && vmio.getSCByNames(restoreSCName) != "" {
 		return restoreSCName
 	}

@@ -47,7 +47,7 @@ func TestResolveImageSC(t *testing.T) {
 		expected   string
 		errorParts []string
 	}{
-		{name: "no backups uses URL-derived fallback", imageID: "default/image-a", expected: "lh-original-uid"},
+		{name: "no backup references the image", imageID: "default/image-a", expected: ""},
 		{
 			name: "legacy name", imageID: "default/image-a", expected: "longhorn-image-a",
 			disks: []harvesterv1.VolumeBackup{
@@ -62,7 +62,7 @@ func TestResolveImageSC(t *testing.T) {
 			},
 		},
 		{
-			name: "missing annotation or SC name", imageID: "default/image-a", expected: "lh-original-uid",
+			name: "missing annotation or SC name", imageID: "default/image-a", expected: "",
 			disks: []harvesterv1.VolumeBackup{
 				volumeBackupFromImage("", ptr.To("harvester-longhorn")),
 				volumeBackupFromImage("default/image-a", nil),
@@ -70,7 +70,7 @@ func TestResolveImageSC(t *testing.T) {
 			},
 		},
 		{
-			name: "unrelated image", imageID: "default/image-a", expected: "lh-original-uid",
+			name: "unrelated image", imageID: "default/image-a", expected: "",
 			disks: []harvesterv1.VolumeBackup{
 				volumeBackupFromImage("default/image-b", ptr.To("other-sc")),
 			},
@@ -115,19 +115,8 @@ func TestResolveImageSC(t *testing.T) {
 			errorParts: []string{"default/image-a", "other/image-a", "shared-sc"},
 		},
 		{
-			name: "custom URL-derived fallback", imageID: "default/image-a",
-			url: "s3://bucket?backingImage=custom-image", expected: "custom-image",
-		},
-		{
-			name: "missing fallback name is rejected", imageID: "default/image-a",
-			url: "s3://bucket", errorParts: []string{"default/image-a", "cannot resolve"},
-		},
-		{
-			name: "fallback name conflicts with another recorded image", imageID: "default/image-a",
-			disks: []harvesterv1.VolumeBackup{
-				volumeBackupFromImage("other/image-b", ptr.To("lh-original-uid")),
-			},
-			errorParts: []string{"default/image-a", "other/image-b", "lh-original-uid"},
+			name: "URL is not used for the name", imageID: "default/image-a",
+			url: "s3://bucket?backingImage=custom-image", expected: "",
 		},
 	}
 
@@ -204,6 +193,7 @@ func TestSyncVMImagesFromFolderRejectsAmbiguity(t *testing.T) {
 		vmImageCache:                    fakeclients.VirtualMachineImageCache(client.HarvesterhciV1beta1().VirtualMachineImages),
 		namespaceCache:                  fakeclients.NamespaceCache(kubeClient.CoreV1().Namespaces),
 		longhornBackupBackingImageCache: backingImages,
+		backingImageCache:               fakeclients.BackingImageCache(client.LonghornV1beta2().BackingImages),
 	}
 	store := &imageMetadataStore{files: map[string][]byte{}}
 	folder := "images/default"
@@ -222,7 +212,8 @@ func TestSyncVMImagesFromFolderRejectsAmbiguity(t *testing.T) {
 		}
 		metadata := VirtualMachineImageMetadata{
 			Name: name, DisplayName: name,
-			URL: "s3://bucket?backingImage=vmi-" + name,
+			URL:      "s3://bucket?backingImage=vmi-" + name,
+			Checksum: "checksum-" + name,
 		}
 		data, err := json.Marshal(metadata)
 		require.NoError(t, err)
@@ -231,7 +222,9 @@ func TestSyncVMImagesFromFolderRejectsAmbiguity(t *testing.T) {
 		store.files[filepath.Join(folder, fileName)] = data
 		backingImages.images = append(backingImages.images, &lhv1.BackupBackingImage{
 			Status: lhv1.BackupBackingImageStatus{
-				BackingImage: "vmi-" + name, State: "Completed",
+				BackingImage: "vmi-" + name,
+				State:        lhv1.BackupStateCompleted,
+				Checksum:     metadata.Checksum,
 			},
 		})
 	}
@@ -245,13 +238,13 @@ func TestSyncVMImagesFromFolderRejectsAmbiguity(t *testing.T) {
 		context.Background(), metav1.ListOptions{},
 	)
 	require.NoError(t, err)
-	require.Len(t, images.Items, 2)
+	require.Len(t, images.Items, 1)
 	createdNames := map[string]string{}
 	for _, image := range images.Items {
 		require.NotEmpty(t, image.Spec.BackingImageName)
 		createdNames[image.Name] = image.Spec.BackingImageName
 	}
-	require.Equal(t, map[string]string{"good": "good-sc", "fallback": "lh-fallback"}, createdNames)
+	require.Equal(t, map[string]string{"good": "good-sc"}, createdNames)
 }
 
 func TestCheckImageSCOwner(t *testing.T) {
@@ -361,4 +354,154 @@ func TestCheckDependentStorageClassExistRejectsForeignSC(t *testing.T) {
 		},
 	}
 	require.False(t, handler.checkDependentStorageClassExist(backup))
+}
+
+func TestRestoreImageChecksums(t *testing.T) {
+	const checksum = "expected-checksum"
+	backup := func(name string, state lhv1.BackupState, sum string) *lhv1.BackupBackingImage {
+		return &lhv1.BackupBackingImage{
+			Status: lhv1.BackupBackingImageStatus{BackingImage: name, State: state, Checksum: sum},
+		}
+	}
+	ready := backup("vmi-source", lhv1.BackupStateCompleted, checksum)
+	pending := backup("vmi-source", lhv1.BackupStateInProgress, checksum)
+	other := backup("vmi-other", lhv1.BackupStateCompleted, checksum)
+	otherPending := backup("vmi-other", lhv1.BackupStateInProgress, checksum)
+	mismatch := backup("vmi-source", lhv1.BackupStateCompleted, "different")
+	missing := backup("vmi-source", lhv1.BackupStateCompleted, "")
+	deleting := ready.DeepCopy()
+	deleting.DeletionTimestamp = ptr.To(metav1.Now())
+	otherTarget := ready.DeepCopy()
+	otherTarget.Spec.BackupTargetName = "other-target"
+
+	tests := []struct {
+		name             string
+		backups          []*lhv1.BackupBackingImage
+		metadataChecksum string
+		localChecksum    *string
+		wantCreated      bool
+	}{
+		{"fresh restore", []*lhv1.BackupBackingImage{otherPending, ready}, checksum, nil, true},
+		{"other target first", []*lhv1.BackupBackingImage{otherTarget, ready}, checksum, nil, true},
+		{"matching backup pending", []*lhv1.BackupBackingImage{other, pending}, checksum, nil, false},
+		{"no matching backup", []*lhv1.BackupBackingImage{other}, checksum, nil, false},
+		{"deleting backup", []*lhv1.BackupBackingImage{deleting}, checksum, nil, false},
+		{"different target", []*lhv1.BackupBackingImage{otherTarget}, checksum, nil, false},
+		{"backup mismatch", []*lhv1.BackupBackingImage{other, mismatch}, checksum, nil, false},
+		{"missing backup checksum", []*lhv1.BackupBackingImage{missing}, checksum, nil, false},
+		{"missing metadata checksum", []*lhv1.BackupBackingImage{ready}, "", nil, false},
+		{"both checksums empty", []*lhv1.BackupBackingImage{missing}, "", nil, false},
+		{"matching local image", []*lhv1.BackupBackingImage{ready}, checksum, ptr.To(checksum), true},
+		{"local mismatch", []*lhv1.BackupBackingImage{ready}, checksum, ptr.To("different"), false},
+		{"missing local checksum", []*lhv1.BackupBackingImage{ready}, checksum, ptr.To(""), false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset()
+			if tc.localChecksum != nil {
+				bi := &lhv1.BackingImage{
+					ObjectMeta: metav1.ObjectMeta{Name: "vmi-source", Namespace: util.LonghornSystemNamespaceName},
+					Spec:       lhv1.BackingImageSpec{Checksum: checksum},
+					Status:     lhv1.BackingImageStatus{Checksum: *tc.localChecksum},
+				}
+				backingImages := client.LonghornV1beta2().BackingImages(bi.Namespace)
+				_, err := backingImages.Create(context.Background(), bi, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			kubeClient := kubefake.NewSimpleClientset(&corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: "default"},
+			})
+			handler := &MetadataHandler{
+				vmImages:                        fakeclients.VirtualMachineImageClient(client.HarvesterhciV1beta1().VirtualMachineImages),
+				vmImageCache:                    fakeclients.VirtualMachineImageCache(client.HarvesterhciV1beta1().VirtualMachineImages),
+				namespaceCache:                  fakeclients.NamespaceCache(kubeClient.CoreV1().Namespaces),
+				backingImageCache:               fakeclients.BackingImageCache(client.LonghornV1beta2().BackingImages),
+				longhornBackupBackingImageCache: &metadataBackupImageCache{images: tc.backups},
+			}
+			metadata := VirtualMachineImageMetadata{
+				Namespace: "default", Name: "image-a", DisplayName: "image-a",
+				URL: "s3://bucket?backingImage=vmi-source", Checksum: tc.metadataChecksum,
+			}
+			err := handler.createVMImageIfNotExist(metadata, "longhorn-image-a")
+			require.NoError(t, err)
+			images, err := handler.vmImageCache.List(metadata.Namespace, labels.Everything())
+			require.NoError(t, err)
+			if !tc.wantCreated {
+				require.Empty(t, images)
+				return
+			}
+			require.Len(t, images, 1)
+			require.Equal(t, checksum, images[0].Spec.Checksum)
+		})
+	}
+}
+
+func TestAmbiguousImageBackup(t *testing.T) {
+	backup := &lhv1.BackupBackingImage{
+		Status: lhv1.BackupBackingImageStatus{
+			BackingImage: "vmi-source",
+			State:        lhv1.BackupStateCompleted,
+			Checksum:     "expected",
+		},
+	}
+	other := backup.DeepCopy()
+	other.Status.Checksum = "different"
+	handler := &MetadataHandler{
+		longhornBackupBackingImageCache: &metadataBackupImageCache{
+			images: []*lhv1.BackupBackingImage{backup, other},
+		},
+	}
+	match, err := handler.findCompletedImageBackup("vmi-source")
+	require.ErrorContains(t, err, "multiple completed backups")
+	require.Nil(t, match)
+}
+
+func TestRestoreMissingVMImageWaitsForBackup(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	kubeClient := kubefake.NewSimpleClientset(&corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: metav1.NamespaceDefault},
+	})
+	handler := &MetadataHandler{
+		vmImages:          fakeclients.VirtualMachineImageClient(client.HarvesterhciV1beta1().VirtualMachineImages),
+		vmImageCache:      fakeclients.VirtualMachineImageCache(client.HarvesterhciV1beta1().VirtualMachineImages),
+		namespaceCache:    fakeclients.NamespaceCache(kubeClient.CoreV1().Namespaces),
+		backingImageCache: fakeclients.BackingImageCache(client.LonghornV1beta2().BackingImages),
+		longhornBackupBackingImageCache: &metadataBackupImageCache{images: []*lhv1.BackupBackingImage{{
+			Status: lhv1.BackupBackingImageStatus{
+				BackingImage: "vmi-image-a",
+				State:        lhv1.BackupStateCompleted,
+				Checksum:     "checksum-a",
+			},
+		}}},
+	}
+
+	metadata := &VirtualMachineImageMetadata{
+		Namespace: "default", Name: "image-a", DisplayName: "image-a",
+		URL: "s3://bucket?backingImage=vmi-image-a", Checksum: "checksum-a",
+	}
+
+	listImages := func() []harvesterv1.VirtualMachineImage {
+		images, err := client.HarvesterhciV1beta1().VirtualMachineImages("default").List(
+			context.Background(), metav1.ListOptions{},
+		)
+		require.NoError(t, err)
+		return images.Items
+	}
+
+	// First refresh: the image metadata and its completed backing image backup
+	// are on the backup target, but no VM backup references the image yet.
+	require.NoError(t, handler.restoreMissingVMImage(metadata, nil))
+	require.Empty(t, listImages())
+
+	// Second refresh: a VM backup that recorded the legacy StorageClass appears.
+	backups := []*VirtualMachineBackupMetadata{{
+		VolumeBackups: []harvesterv1.VolumeBackup{
+			volumeBackupFromImage("default/image-a", ptr.To("longhorn-image-a")),
+		},
+	}}
+	require.NoError(t, handler.restoreMissingVMImage(metadata, backups))
+	images := listImages()
+	require.Len(t, images, 1)
+	require.Equal(t, "longhorn-image-a", images[0].Spec.BackingImageName)
 }
