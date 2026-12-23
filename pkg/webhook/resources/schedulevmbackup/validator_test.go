@@ -71,20 +71,18 @@ func TestCreate(t *testing.T) {
 			noVM:       true,
 		},
 		{
-			name:       "rejects source VM with dataVolume reference",
+			name:       "allows source VM with dataVolume reference",
 			backupType: v1beta1.Snapshot,
-			volumes: []kubevirtv1.Volume{pvcVolume, {
+			volumes: []kubevirtv1.Volume{{
 				Name:         "data",
 				VolumeSource: kubevirtv1.VolumeSource{DataVolume: &kubevirtv1.DataVolumeSource{Name: "test-dv"}},
 			}},
-			wantError: "cannot back up VM default/test-vm: volume data references DataVolume test-dv, only persistentVolumeClaim references are supported",
-			field:     "spec.vmbackup.source.name",
 		},
 		{
-			name:       "rejects source VM without PVC volumes",
+			name:       "rejects source VM without volumes",
 			backupType: v1beta1.Snapshot,
 			volumes:    []kubevirtv1.Volume{},
-			wantError:  "cannot back up VM default/test-vm: it has no persistentVolumeClaim volumes",
+			wantError:  "cannot back up VM default/test-vm: it has no persistentVolumeClaim or dataVolume volumes",
 			field:      "spec.vmbackup.source.name",
 		},
 		{

@@ -330,16 +330,17 @@ func (vf *vmformatter) canDoBackup(vm *kubevirtv1.VirtualMachine, vmi *kubevirtv
 	}
 
 	volumes := vm.Spec.Template.Spec.Volumes
-	for _, vol := range volumes {
-		if vol.PersistentVolumeClaim == nil {
+	for i := range volumes {
+		claimName := util.GetVolumeClaimName(&volumes[i])
+		if claimName == "" {
 			continue
 		}
-		pvc, err := vf.pvcCache.Get(vm.Namespace, vol.PersistentVolumeClaim.ClaimName)
+		pvc, err := vf.pvcCache.Get(vm.Namespace, claimName)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			logrus.Errorf("Can't get PVC %s/%s, err: %+v", vm.Namespace, vol.PersistentVolumeClaim.ClaimName, err)
+			logrus.Errorf("Can't get PVC %s/%s, err: %+v", vm.Namespace, claimName, err)
 			return false
 		}
 		if !vf.canBackupPVC(pvc) {
@@ -351,8 +352,10 @@ func (vf *vmformatter) canDoBackup(vm *kubevirtv1.VirtualMachine, vmi *kubevirtv
 }
 
 func (vf *vmformatter) canBackupPVC(pvc *corev1.PersistentVolumeClaim) bool {
-	// additional check, we did not support backup with CDI volume
-	if _, found := pvc.Annotations[cdicommon.AnnCreatedForDataVolume]; found {
+	// This action creates a native Longhorn backup. CDI volumes on any other
+	// storage cannot be backed up that way.
+	if _, found := pvc.Annotations[cdicommon.AnnCreatedForDataVolume]; found &&
+		util.GetProvisionedPVCProvisioner(pvc, vf.scCache) != util.CSIProvisionerLonghorn {
 		return false
 	}
 
@@ -399,16 +402,17 @@ func (vf *vmformatter) canDoSnapshot(vm *kubevirtv1.VirtualMachine, vmi *kubevir
 	}
 
 	volumes := vm.Spec.Template.Spec.Volumes
-	for _, vol := range volumes {
-		if vol.PersistentVolumeClaim == nil {
+	for i := range volumes {
+		claimName := util.GetVolumeClaimName(&volumes[i])
+		if claimName == "" {
 			continue
 		}
-		pvc, err := vf.pvcCache.Get(vm.Namespace, vol.PersistentVolumeClaim.ClaimName)
+		pvc, err := vf.pvcCache.Get(vm.Namespace, claimName)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			logrus.Errorf("Can't get PVC %s/%s, err: %+v", vm.Namespace, vol.PersistentVolumeClaim.ClaimName, err)
+			logrus.Errorf("Can't get PVC %s/%s, err: %+v", vm.Namespace, claimName, err)
 			return false
 		}
 		provisioner := util.GetProvisionedPVCProvisioner(pvc, vf.scCache)

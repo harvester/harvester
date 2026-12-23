@@ -10,9 +10,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubevirtv1 "kubevirt.io/api/core/v1"
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/backup/common"
+	ctlcdiv1 "github.com/harvester/harvester/pkg/generated/controllers/cdi.kubevirt.io/v1beta1"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
 	ctlkubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
 	ctllonghornv1 "github.com/harvester/harvester/pkg/generated/controllers/longhorn.io/v1beta2"
@@ -43,6 +45,7 @@ func NewValidator(
 	scCache ctlstoragev1.StorageClassCache,
 	resourceQuotaCache ctlharvesterv1.ResourceQuotaCache,
 	vmimCache ctlkubevirtv1.VirtualMachineInstanceMigrationCache,
+	dvCache ctlcdiv1.DataVolumeCache,
 	targets backuputil.TargetClient,
 ) types.Validator {
 	return &virtualMachineBackupValidator{
@@ -56,6 +59,7 @@ func NewValidator(
 		scCache:            scCache,
 		resourceQuotaCache: resourceQuotaCache,
 		vmimCache:          vmimCache,
+		dvCache:            dvCache,
 		vmbr:               common.NewVMBackupReader(),
 		vmrr:               restorecommon.NewVMRestoreReader(),
 	}
@@ -74,6 +78,7 @@ type virtualMachineBackupValidator struct {
 	scCache            ctlstoragev1.StorageClassCache
 	resourceQuotaCache ctlharvesterv1.ResourceQuotaCache
 	vmimCache          ctlkubevirtv1.VirtualMachineInstanceMigrationCache
+	dvCache            ctlcdiv1.DataVolumeCache
 	vmbr               common.VMBackupReader
 	vmrr               restorecommon.VMRestoreReader
 }
@@ -173,12 +178,16 @@ func (v *virtualMachineBackupValidator) checkBackupVolumes(
 		return err
 	}
 
-	for _, volume := range vm.Spec.Template.Spec.Volumes {
-		if volume.PersistentVolumeClaim == nil {
+	volumes := vm.Spec.Template.Spec.Volumes
+	for i := range volumes {
+		pvcName := util.GetVolumeClaimName(&volumes[i])
+		if pvcName == "" {
 			continue
 		}
+		if err := v.checkDataVolume(vm, &volumes[i]); err != nil {
+			return err
+		}
 
-		pvcName := volume.PersistentVolumeClaim.ClaimName
 		pvc, err := v.pvcCache.Get(vm.Namespace, pvcName)
 		if err != nil {
 			return fmt.Errorf("failed to get PVC %s/%s: %w", vm.Namespace, pvcName, err)
@@ -195,6 +204,31 @@ func (v *virtualMachineBackupValidator) checkBackupVolumes(
 		}
 	}
 
+	return nil
+}
+
+// checkDataVolume rejects DataVolumes that CDI has not finished populating. The
+// PVC can already be bound at that point, so the backup would be incomplete.
+func (v *virtualMachineBackupValidator) checkDataVolume(
+	vm *kubevirtv1.VirtualMachine,
+	volume *kubevirtv1.Volume,
+) error {
+	if volume.DataVolume == nil {
+		return nil
+	}
+
+	dv, err := v.dvCache.Get(vm.Namespace, volume.DataVolume.Name)
+	if apierrors.IsNotFound(err) {
+		// The DataVolume may be removed after its PVC has been populated.
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get DataVolume %s/%s: %w", vm.Namespace, volume.DataVolume.Name, err)
+	}
+	if dv.Status.Phase != cdiv1.Succeeded {
+		return fmt.Errorf("DataVolume %s/%s of VM %s is not ready, current phase: %q",
+			dv.Namespace, dv.Name, vm.Name, dv.Status.Phase)
+	}
 	return nil
 }
 

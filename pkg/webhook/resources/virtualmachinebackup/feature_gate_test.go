@@ -112,6 +112,7 @@ func gateValidator(target string) *virtualMachineBackupValidator {
 		setting:            fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings),
 		pvcCache:           fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims),
 		scCache:            fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
+		dvCache:            dataVolumeCache{},
 		resourceQuotaCache: absentQuotaCache{},
 		vmimCache:          emptyMigrationCache{},
 		vmbr:               common.NewVMBackupReader(),

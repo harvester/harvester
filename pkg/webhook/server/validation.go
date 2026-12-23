@@ -183,6 +183,7 @@ func Validation(clients *clients.Clients, options *config.Options, crdExists boo
 			clients.StorageFactory.Storage().V1().StorageClass().Cache(),
 			clients.HarvesterFactory.Harvesterhci().V1beta1().ResourceQuota().Cache(),
 			clients.KubevirtFactory.Kubevirt().V1().VirtualMachineInstanceMigration().Cache(),
+			clients.CdiFactory.Cdi().V1beta1().DataVolume().Cache(),
 			backuputil.TargetClient{
 				Settings: clients.HarvesterFactory.Harvesterhci().V1beta1().Setting(),
 				Secrets:  clients.CoreFactory.Core().V1().Secret(),

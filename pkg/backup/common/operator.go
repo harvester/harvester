@@ -956,9 +956,9 @@ func volumeToPVCMappings(volumes []kubevirtv1.Volume) map[string]string {
 
 	pvcs := make(map[string]string, len(volumes))
 
-	for _, volume := range volumes {
-		if volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName != "" {
-			pvcs[volume.Name] = volume.PersistentVolumeClaim.ClaimName
+	for i := range volumes {
+		if claimName := util.GetVolumeClaimName(&volumes[i]); claimName != "" {
+			pvcs[volumes[i].Name] = claimName
 		}
 	}
 
