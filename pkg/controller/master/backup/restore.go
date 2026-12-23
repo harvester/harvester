@@ -638,12 +638,36 @@ func (h *RestoreHandler) updateExistingVM(
 	haltedRunStrategy := kubevirtv1.RunStrategyHalted
 	vmCpy.Spec.RunStrategy = &haltedRunStrategy
 	vmCpy.Spec.Template.Spec.Volumes = newVolumes
+	vmCpy.Spec.DataVolumeTemplates = referencedDataVolumeTemplates(vmCpy.Spec.DataVolumeTemplates, newVolumes)
 
 	if err := h.setRestoreAnnotations(vmCpy, vmr); err != nil {
 		return nil, err
 	}
 
 	return h.vmClient.Update(vmCpy)
+}
+
+// referencedDataVolumeTemplates returns the templates that are still referenced
+// by a volume. KubeVirt rejects VMs with unreferenced templates, and would
+// recreate and import the DataVolumes that the restored PVCs have replaced.
+func referencedDataVolumeTemplates(
+	templates []kubevirtv1.DataVolumeTemplateSpec,
+	volumes []kubevirtv1.Volume,
+) []kubevirtv1.DataVolumeTemplateSpec {
+	claimNames := make(map[string]struct{}, len(volumes))
+	for i := range volumes {
+		if claimName := util.GetVolumeClaimName(&volumes[i]); claimName != "" {
+			claimNames[claimName] = struct{}{}
+		}
+	}
+
+	var referenced []kubevirtv1.DataVolumeTemplateSpec
+	for _, template := range templates {
+		if _, ok := claimNames[template.Name]; ok {
+			referenced = append(referenced, template)
+		}
+	}
+	return referenced
 }
 
 // setRestoreAnnotations sets the required restore annotations on the VM. The
