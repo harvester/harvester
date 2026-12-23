@@ -25,6 +25,9 @@ import (
 // referenced through persistentVolumeClaim. It skips dataVolume references, so
 // the backup either never becomes ready or silently misses disks.
 func ValidateBackupSourceVolumes(vm *kubevirtv1.VirtualMachine) error {
+	if vm.Spec.Template == nil {
+		return fmt.Errorf("cannot back up VM %s/%s: it has no template", vm.Namespace, vm.Name)
+	}
 	hasPVC := false
 	for _, volume := range vm.Spec.Template.Spec.Volumes {
 		if volume.DataVolume != nil {
