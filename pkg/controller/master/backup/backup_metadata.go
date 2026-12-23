@@ -263,14 +263,14 @@ func (h *MetadataHandler) syncVMImage(target *settings.BackupTarget) error {
 	var syncErrors []error
 	for _, namespaceFolder := range namespaceFolders {
 		folderPath := filepath.Join(backuputil.VMImageMetadataFolderPath, namespaceFolder)
-		if err := h.syncImageFolder(folderPath, bsDriver, backups); err != nil {
+		if err := h.syncVMImagesFromFolder(folderPath, bsDriver, backups); err != nil {
 			syncErrors = append(syncErrors, err)
 		}
 	}
 	return errors.Join(syncErrors...)
 }
 
-func (h *MetadataHandler) syncImageFolder(
+func (h *MetadataHandler) syncVMImagesFromFolder(
 	folderPath string,
 	bsDriver backupstore.BackupStoreDriver,
 	backups []*VirtualMachineBackupMetadata,
@@ -291,14 +291,14 @@ func (h *MetadataHandler) syncImageFolder(
 		if imageMetadata.Namespace == "" {
 			imageMetadata.Namespace = metav1.NamespaceDefault
 		}
-		if err := h.syncImage(imageMetadata, backups); err != nil {
+		if err := h.restoreMissingVMImage(imageMetadata, backups); err != nil {
 			syncErrors = append(syncErrors, fmt.Errorf("sync VM image metadata %s: %w", filePath, err))
 		}
 	}
 	return errors.Join(syncErrors...)
 }
 
-func (h *MetadataHandler) syncImage(
+func (h *MetadataHandler) restoreMissingVMImage(
 	imageMetadata *VirtualMachineImageMetadata,
 	backups []*VirtualMachineBackupMetadata,
 ) error {
@@ -753,35 +753,41 @@ func resolveImageSC(
 	if err != nil {
 		return "", err
 	}
-	if err := checkSCOwner(imageID, scName, backups); err != nil {
+	if err := rejectSharedImageSC(imageID, scName, backups); err != nil {
 		return "", err
 	}
 	return scName, nil
 }
 
-// findImageSC returns the unique SC recorded for an image, or empty if none is recorded.
+// findImageSC returns the unique StorageClass name recorded for an image, or "" if none is recorded.
 func findImageSC(imageID string, backups []*VirtualMachineBackupMetadata) (string, error) {
 	var scName string
 	for _, backup := range backups {
-		for _, volumeBackup := range backup.VolumeBackups {
-			pvc := volumeBackup.PersistentVolumeClaim
-			if pvc.ObjectMeta.Annotations[util.AnnotationImageID] != imageID {
-				continue
-			}
-			name := pvc.Spec.StorageClassName
-			if name == nil || *name == "" {
-				continue
-			}
-			if scName != "" && scName != *name {
-				return "", fmt.Errorf(
-					"VM image %s references multiple StorageClass names: %s, %s",
-					imageID, scName, *name,
-				)
-			}
-			scName = *name
+		var err error
+		scName, err = backup.mergeImageSC(imageID, scName)
+		if err != nil {
+			return "", err
 		}
 	}
 	return scName, nil
+}
+
+func (backup *VirtualMachineBackupMetadata) mergeImageSC(imageID, current string) (string, error) {
+	for i := range backup.VolumeBackups {
+		pvc := &backup.VolumeBackups[i].PersistentVolumeClaim
+		name := ptr.Deref(pvc.Spec.StorageClassName, "")
+		if name == "" || pvc.ObjectMeta.Annotations[util.AnnotationImageID] != imageID {
+			continue
+		}
+		if current != "" && current != name {
+			return "", fmt.Errorf(
+				"VM image %s references multiple StorageClass names: %s, %s",
+				imageID, current, name,
+			)
+		}
+		current = name
+	}
+	return current, nil
 }
 
 func resolveRestoreSC(imageMetadata *VirtualMachineImageMetadata) (string, error) {
@@ -801,26 +807,33 @@ func resolveRestoreSC(imageMetadata *VirtualMachineImageMetadata) (string, error
 	return scName, nil
 }
 
-// checkSCOwner rejects SC names recorded for another backed-up image.
-func checkSCOwner(imageID, scName string, backups []*VirtualMachineBackupMetadata) error {
+func rejectSharedImageSC(imageID, scName string, backups []*VirtualMachineBackupMetadata) error {
 	for _, backup := range backups {
-		for _, volumeBackup := range backup.VolumeBackups {
-			pvc := volumeBackup.PersistentVolumeClaim
-			otherID := pvc.ObjectMeta.Annotations[util.AnnotationImageID]
-			if otherID == "" || otherID == imageID {
-				continue
-			}
-			name := pvc.Spec.StorageClassName
-			if name == nil || *name != scName {
-				continue
-			}
-			return fmt.Errorf(
-				"VM images %s and %s reference the same StorageClass %s",
-				imageID, otherID, scName,
-			)
+		otherID := backup.findOtherImageUsingSC(imageID, scName)
+		if otherID == "" {
+			continue
 		}
+		return fmt.Errorf(
+			"VM images %s and %s reference the same StorageClass %s",
+			imageID, otherID, scName,
+		)
 	}
 	return nil
+}
+
+func (backup *VirtualMachineBackupMetadata) findOtherImageUsingSC(imageID, scName string) string {
+	for i := range backup.VolumeBackups {
+		pvc := &backup.VolumeBackups[i].PersistentVolumeClaim
+		name := pvc.Spec.StorageClassName
+		if name == nil || *name != scName {
+			continue
+		}
+		otherID := pvc.ObjectMeta.Annotations[util.AnnotationImageID]
+		if otherID != "" && otherID != imageID {
+			return otherID
+		}
+	}
+	return ""
 }
 
 // loadAllVMBackupMetadata reads VM backup metadata from namespace folders.

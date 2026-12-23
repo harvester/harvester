@@ -193,7 +193,7 @@ func (c *metadataBackupImageCache) List(string, labels.Selector) ([]*lhv1.Backup
 	return c.images, nil
 }
 
-func TestSyncImageFolderRejectsAmbiguity(t *testing.T) {
+func TestSyncVMImagesFromFolderRejectsAmbiguity(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	kubeClient := kubefake.NewSimpleClientset(&corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: metav1.NamespaceDefault},
@@ -236,7 +236,7 @@ func TestSyncImageFolderRejectsAmbiguity(t *testing.T) {
 		})
 	}
 
-	err := handler.syncImageFolder(folder, store, backups)
+	err := handler.syncVMImagesFromFolder(folder, store, backups)
 	require.Error(t, err)
 	for _, part := range []string{"default/blocked-a", "default/blocked-b", "shared-sc"} {
 		require.Contains(t, err.Error(), part)
