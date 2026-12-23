@@ -20,6 +20,28 @@ import (
 	werror "github.com/harvester/harvester/pkg/webhook/error"
 )
 
+// ValidateBackupSourceVolumes ensures that every disk of the VM can be included
+// in a VM backup or snapshot. The backup controller only collects disks that are
+// referenced through persistentVolumeClaim. It skips dataVolume references, so
+// the backup either never becomes ready or silently misses disks.
+func ValidateBackupSourceVolumes(vm *kubevirtv1.VirtualMachine) error {
+	hasPVC := false
+	for _, volume := range vm.Spec.Template.Spec.Volumes {
+		if volume.DataVolume != nil {
+			return fmt.Errorf("cannot back up VM %s/%s: volume %s references DataVolume %s, only persistentVolumeClaim references are supported",
+				vm.Namespace, vm.Name, volume.Name, volume.DataVolume.Name)
+		}
+		// The backup controller ignores empty claim names as well.
+		if volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName != "" {
+			hasPVC = true
+		}
+	}
+	if !hasPVC {
+		return fmt.Errorf("cannot back up VM %s/%s: it has no persistentVolumeClaim volumes", vm.Namespace, vm.Name)
+	}
+	return nil
+}
+
 func CheckTotalSnapshotSizeOnVM(
 	pvcCache ctlcorev1.PersistentVolumeClaimCache,
 	engineCache ctllonghornv1.EngineCache,

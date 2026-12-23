@@ -8,16 +8,19 @@ import (
 	ctlv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/robfig/cron"
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
+	ctlkubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
 	"github.com/harvester/harvester/pkg/settings"
 	"github.com/harvester/harvester/pkg/util"
 	backuputil "github.com/harvester/harvester/pkg/util/backup"
 	werror "github.com/harvester/harvester/pkg/webhook/error"
 	"github.com/harvester/harvester/pkg/webhook/indexeres"
 	"github.com/harvester/harvester/pkg/webhook/types"
+	webhookutil "github.com/harvester/harvester/pkg/webhook/util"
 )
 
 const (
@@ -26,6 +29,7 @@ const (
 	fieldSuspend      = "spec.suspend"
 	fieldVMBackup     = "spec.vmbackup"
 	fieldVMBackupType = "spec.vmbackup.type"
+	fieldSourceName   = "spec.vmbackup.source.name"
 
 	minCronGranularity = time.Hour
 	minCronOffset      = 10 * time.Minute
@@ -36,17 +40,20 @@ type scheuldeVMBackupValidator struct {
 	settingCache   ctlharvesterv1.SettingCache
 	secretCache    ctlv1.SecretCache
 	svmbackupCache ctlharvesterv1.ScheduleVMBackupCache
+	vmCache        ctlkubevirtv1.VirtualMachineCache
 }
 
 func NewValidator(
 	settingCache ctlharvesterv1.SettingCache,
 	secretCache ctlv1.SecretCache,
 	svmbackupCache ctlharvesterv1.ScheduleVMBackupCache,
+	vmCache ctlkubevirtv1.VirtualMachineCache,
 ) types.Validator {
 	return &scheuldeVMBackupValidator{
 		settingCache:   settingCache,
 		secretCache:    secretCache,
 		svmbackupCache: svmbackupCache,
+		vmCache:        vmCache,
 	}
 }
 
@@ -88,6 +95,24 @@ func (v *scheuldeVMBackupValidator) checkTargetHealth() error {
 		return err
 	}
 
+	return nil
+}
+
+// checkSourceVM rejects source VMs whose backups would always be denied. The
+// schedule controller only logs denied backups and does not count them as
+// failures, so the user would not notice that the VM is never backed up.
+func (v *scheuldeVMBackupValidator) checkSourceVM(svmbackup *v1beta1.ScheduleVMBackup) error {
+	vm, err := v.vmCache.Get(svmbackup.Namespace, svmbackup.Spec.VMBackupSpec.Source.Name)
+	if apierrors.IsNotFound(err) {
+		// Schedules may be created before their source VM.
+		return nil
+	}
+	if err != nil {
+		return werror.NewInternalError(fmt.Sprintf("failed to get source VM: %v", err))
+	}
+	if err := webhookutil.ValidateBackupSourceVolumes(vm); err != nil {
+		return werror.NewInvalidError(err.Error(), fieldSourceName)
+	}
 	return nil
 }
 
@@ -158,6 +183,10 @@ func (v *scheuldeVMBackupValidator) Create(_ *types.Request, newObj runtime.Obje
 		//we should only find one existing schedule
 		msg := fmt.Sprintf("VM %s already has %s schedule", srcVM, svmbackups[0].Spec.VMBackupSpec.Type)
 		return werror.NewInvalidError(msg, fieldVMBackup)
+	}
+
+	if err := v.checkSourceVM(newSVMBackup); err != nil {
+		return err
 	}
 
 	if newSVMBackup.Spec.VMBackupSpec.Type == v1beta1.Snapshot {
