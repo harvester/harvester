@@ -17,6 +17,7 @@ import (
 	"k8s.io/utils/ptr"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+	cdicommon "kubevirt.io/containerized-data-importer/pkg/controller/common"
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/backup/common"
@@ -92,6 +93,18 @@ func TestCreateSourceVolumes(t *testing.T) {
 				wantErr: `DataVolume default/test-dv of VM test-vm is not ready, current phase: "ImportInProgress"`,
 			},
 			{
+				name:    "import in progress, referenced as PVC",
+				volumes: []kubevirtv1.Volume{pvcVolume("test-dv")},
+				dvPhase: ptr.To(cdiv1.ImportInProgress),
+				wantErr: `DataVolume default/test-dv of VM test-vm is not ready, current phase: "ImportInProgress"`,
+			},
+			{
+				name:    "populated dataVolume, referenced as PVC",
+				volumes: []kubevirtv1.Volume{pvcVolume("test-dv")},
+				dvPhase: ptr.To(cdiv1.Succeeded),
+			},
+			{name: "removed DataVolume object, referenced as PVC", volumes: []kubevirtv1.Volume{pvcVolume("test-dv")}},
+			{
 				name:    "missing dataVolume PVC",
 				volumes: []kubevirtv1.Volume{dataVolume("missing-dv")},
 				wantErr: "failed to get PVC default/missing-dv",
@@ -102,11 +115,13 @@ func TestCreateSourceVolumes(t *testing.T) {
 				validator := gateValidator(`{"type":"s3","bucketName":"backups","thirdPartyBackupEnabled":true}`)
 				vm := newVM("default", "test-vm")
 				vm.Spec.Template.Spec.Volumes = tt.volumes
+				dvPVC := newPVCWithMode("default", "test-dv", "dv-pv", "other", ptr.To(corev1.PersistentVolumeBlock))
+				dvPVC.Annotations = map[string]string{cdicommon.AnnCreatedForDataVolume: "dv-uid"}
 				objects := []runtime.Object{
 					vm,
 					newStorageClass("other", "example.com/csi"),
 					newPVCWithMode("default", "test-pvc", "test-pv", "other", ptr.To(corev1.PersistentVolumeBlock)),
-					newPVCWithMode("default", "test-dv", "dv-pv", "other", ptr.To(corev1.PersistentVolumeBlock)),
+					dvPVC,
 				}
 				if tt.dvPhase != nil {
 					validator.dvCache = dataVolumeCache{"default/test-dv": *tt.dvPhase}

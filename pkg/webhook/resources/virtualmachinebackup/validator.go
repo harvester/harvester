@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+	cdicommon "kubevirt.io/containerized-data-importer/pkg/controller/common"
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/backup/common"
@@ -184,15 +185,15 @@ func (v *virtualMachineBackupValidator) checkBackupVolumes(
 		if pvcName == "" {
 			continue
 		}
-		if err := v.checkDataVolume(vm, &volumes[i]); err != nil {
-			return err
-		}
 
 		pvc, err := v.pvcCache.Get(vm.Namespace, pvcName)
 		if err != nil {
 			return fmt.Errorf("failed to get PVC %s/%s: %w", vm.Namespace, pvcName, err)
 		}
 
+		if err := v.checkDataVolume(vm, &volumes[i], pvc); err != nil {
+			return err
+		}
 		if err := v.checkLonghornVolume(vm, pvc, backupType); err != nil {
 			return err
 		}
@@ -208,22 +209,25 @@ func (v *virtualMachineBackupValidator) checkBackupVolumes(
 }
 
 // checkDataVolume rejects DataVolumes that CDI has not finished populating. The
-// PVC can already be bound at that point, so the backup would be incomplete.
+// PVC can already be bound at that point, so the backup would be incomplete. A VM
+// can also reference the PVC of a DataVolume directly.
 func (v *virtualMachineBackupValidator) checkDataVolume(
 	vm *kubevirtv1.VirtualMachine,
 	volume *kubevirtv1.Volume,
+	pvc *corev1.PersistentVolumeClaim,
 ) error {
-	if volume.DataVolume == nil {
+	_, createdByCDI := pvc.Annotations[cdicommon.AnnCreatedForDataVolume]
+	if volume.DataVolume == nil && !createdByCDI {
 		return nil
 	}
 
-	dv, err := v.dvCache.Get(vm.Namespace, volume.DataVolume.Name)
+	dv, err := v.dvCache.Get(pvc.Namespace, pvc.Name)
 	if apierrors.IsNotFound(err) {
 		// The DataVolume may be removed after its PVC has been populated.
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("failed to get DataVolume %s/%s: %w", vm.Namespace, volume.DataVolume.Name, err)
+		return fmt.Errorf("failed to get DataVolume %s/%s: %w", pvc.Namespace, pvc.Name, err)
 	}
 	if dv.Status.Phase != cdiv1.Succeeded {
 		return fmt.Errorf("DataVolume %s/%s of VM %s is not ready, current phase: %q",
