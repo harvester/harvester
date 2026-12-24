@@ -29,21 +29,14 @@ const (
 )
 
 func (h *Handler) syncContainerdRegistry(setting *harvesterv1.Setting) error {
-	if setting.Value == "" {
-		if err := h.clearContainerdRegistrySecret(); err != nil {
-			return err
-		}
-		return h.copyContainerdRegistryToRancher(nil)
-	}
-
-	registryFromSetting := &containerd.Registry{}
-	if err := json.Unmarshal([]byte(setting.Value), registryFromSetting); err != nil {
+	registryFromSetting, err := generateRegistry(setting)
+	if err != nil {
 		return err
 	}
 
 	registryFromSettingYaml, err := yaml.Marshal(registryFromSetting)
 	if err != nil {
-		return err
+		return fmt.Errorf("error marshaling registry setting to yaml: %w", err)
 	}
 
 	secret, err := h.secretCache.Get(util.CattleSystemNamespaceName, util.ContainerdRegistrySecretName)
@@ -58,6 +51,7 @@ func (h *Handler) syncContainerdRegistry(setting *harvesterv1.Setting) error {
 			},
 		}
 
+		fmt.Println("creating new secret")
 		if _, err := h.secrets.Create(newSecret); err != nil {
 			return err
 		}
@@ -97,25 +91,18 @@ func (h *Handler) syncContainerdRegistry(setting *harvesterv1.Setting) error {
 	return nil
 }
 
-func (h *Handler) clearContainerdRegistrySecret() error {
-	secret, err := h.secretCache.Get(util.CattleSystemNamespaceName, util.ContainerdRegistrySecretName)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return err
+func generateRegistry(setting *harvesterv1.Setting) (*containerd.Registry, error) {
+	defaultRegistry := &containerd.Registry{
+		Mirrors: map[string]containerd.Mirror{
+			"*": {},
+		},
 	}
 
-	toUpdate := secret.DeepCopy()
-	toUpdate.Data = map[string][]byte{
-		util.ContainerdRegistryFileName: []byte(""),
+	if setting.Value == "" {
+		return defaultRegistry, nil
 	}
-	if !reflect.DeepEqual(secret, toUpdate) {
-		if _, err := h.secrets.Update(toUpdate); err != nil {
-			return err
-		}
-	}
-	return nil
+
+	return defaultRegistry, json.Unmarshal([]byte(setting.Value), defaultRegistry)
 }
 
 func (h *Handler) isStaleSecret(secret *corev1.Secret, registryFromSetting *containerd.Registry) (bool, error) {
