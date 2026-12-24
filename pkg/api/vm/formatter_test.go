@@ -81,12 +81,21 @@ func TestCanDoBackupLonghornV2Volumes(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "does not offer backup for volume created for a CDI DataVolume",
+			name: "offers backup for Longhorn v1 volume created for a CDI DataVolume",
 			objects: newObjects(
 				newPVC(namespace, pvcName, pvName, longhornSC, map[string]string{
 					cdicommon.AnnCreatedForDataVolume: "dv-uid",
 				}),
 				newLonghornVolume(pvName, longhornv1beta2.DataEngineTypeV1),
+			),
+			want: true,
+		},
+		{
+			name: "does not offer backup for non-Longhorn volume created for a CDI DataVolume",
+			objects: newObjects(
+				newPVC(namespace, pvcName, pvName, otherSC, map[string]string{
+					cdicommon.AnnCreatedForDataVolume: "dv-uid",
+				}),
 			),
 			want: false,
 		},
@@ -112,8 +121,14 @@ func TestCanDoBackupLonghornV2Volumes(t *testing.T) {
 				volumeCache:  fakeclients.LonghornVolumeCache(clientset.LonghornV1beta2().Volumes),
 			}
 
-			got := vf.canDoBackup(newVM(namespace, vmName, pvcName), nil)
-			assert.Equal(t, tt.want, got)
+			vm := newVM(namespace, vmName, pvcName)
+			assert.Equal(t, tt.want, vf.canDoBackup(vm, nil))
+
+			// A dataVolume reference to the same PVC must give the same result.
+			vm.Spec.Template.Spec.Volumes[0].VolumeSource = kubevirtv1.VolumeSource{
+				DataVolume: &kubevirtv1.DataVolumeSource{Name: pvcName},
+			}
+			assert.Equal(t, tt.want, vf.canDoBackup(vm, nil))
 		})
 	}
 }

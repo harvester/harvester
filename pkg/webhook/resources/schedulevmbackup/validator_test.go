@@ -5,7 +5,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
@@ -15,8 +18,18 @@ import (
 )
 
 func TestCreate(t *testing.T) {
+	pvcVolume := kubevirtv1.Volume{
+		Name: "root",
+		VolumeSource: kubevirtv1.VolumeSource{
+			PersistentVolumeClaim: &kubevirtv1.PersistentVolumeClaimVolumeSource{
+				PersistentVolumeClaimVolumeSource: corev1.PersistentVolumeClaimVolumeSource{ClaimName: "test-pvc"},
+			},
+		},
+	}
 	tests := []struct {
 		name       string
+		volumes    []kubevirtv1.Volume
+		noVM       bool
 		backupType v1beta1.BackupType
 		suspend    bool
 		wantError  string
@@ -53,6 +66,26 @@ func TestCreate(t *testing.T) {
 			backupType: v1beta1.Snapshot,
 		},
 		{
+			name:       "allows schedule before source VM exists",
+			backupType: v1beta1.Snapshot,
+			noVM:       true,
+		},
+		{
+			name:       "allows source VM with dataVolume reference",
+			backupType: v1beta1.Snapshot,
+			volumes: []kubevirtv1.Volume{{
+				Name:         "data",
+				VolumeSource: kubevirtv1.VolumeSource{DataVolume: &kubevirtv1.DataVolumeSource{Name: "test-dv"}},
+			}},
+		},
+		{
+			name:       "rejects source VM without volumes",
+			backupType: v1beta1.Snapshot,
+			volumes:    []kubevirtv1.Volume{},
+			wantError:  "cannot back up VM default/test-vm: it has no persistentVolumeClaim or dataVolume volumes",
+			field:      "spec.vmbackup.source.name",
+		},
+		{
 			name:       "native backup still requires backup target",
 			backupType: v1beta1.Backup,
 			wantError:  "setting backup-target is not set",
@@ -66,11 +99,25 @@ func TestCreate(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: settings.BackupTargetSettingName},
 				Value:      `{}`,
 			}
-			clientset := fake.NewSimpleClientset(setting)
+			objects := []runtime.Object{setting}
+			if !tt.noVM {
+				volumes := tt.volumes
+				if volumes == nil {
+					volumes = []kubevirtv1.Volume{pvcVolume}
+				}
+				objects = append(objects, &kubevirtv1.VirtualMachine{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-vm", Namespace: "default"},
+					Spec: kubevirtv1.VirtualMachineSpec{Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+						Spec: kubevirtv1.VirtualMachineInstanceSpec{Volumes: volumes},
+					}},
+				})
+			}
+			clientset := fake.NewSimpleClientset(objects...)
 			validator := NewValidator(
 				fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings),
 				nil,
 				fakeclients.SVMBackupCache(clientset.HarvesterhciV1beta1().ScheduleVMBackups),
+				fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
 			)
 			schedule := &v1beta1.ScheduleVMBackup{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-schedule", Namespace: "default"},
@@ -80,7 +127,8 @@ func TestCreate(t *testing.T) {
 					MaxFailure: 4,
 					Suspend:    tt.suspend,
 					VMBackupSpec: v1beta1.VirtualMachineBackupSpec{
-						Type: tt.backupType,
+						Source: corev1.TypedLocalObjectReference{Kind: "VirtualMachine", Name: "test-vm"},
+						Type:   tt.backupType,
 					},
 				},
 			}

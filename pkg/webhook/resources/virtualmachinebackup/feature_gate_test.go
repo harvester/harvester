@@ -12,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
@@ -79,7 +80,12 @@ func TestBackupGateInvalidTarget(t *testing.T) {
 }
 
 func gateValidator(target string) *virtualMachineBackupValidator {
-	objects := []runtime.Object{newVM("default", "test-vm"), newCSIDriverConfigSetting()}
+	objects := []runtime.Object{
+		newVM("default", "test-vm", "test-pvc"),
+		newPVCWithMode("default", "test-pvc", "test-pv", "other", ptr.To(corev1.PersistentVolumeBlock)),
+		newStorageClass("other", "example.com/csi"),
+		newCSIDriverConfigSetting(),
+	}
 	if target != "" {
 		objects = append(objects, &v1beta1.Setting{
 			ObjectMeta: metav1.ObjectMeta{Name: settings.BackupTargetSettingName},
@@ -104,6 +110,9 @@ func gateValidator(target string) *virtualMachineBackupValidator {
 		targets:            backuputil.TargetClient{Settings: fakeclients.HarvesterSettingClient(clientset.HarvesterhciV1beta1().Settings), Secrets: fakeclients.SecretClient(clientset.CoreV1().Secrets)},
 		vms:                fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
 		setting:            fakeclients.HarvesterSettingCache(clientset.HarvesterhciV1beta1().Settings),
+		pvcCache:           fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims),
+		scCache:            fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
+		dvCache:            dataVolumeCache{},
 		resourceQuotaCache: absentQuotaCache{},
 		vmimCache:          emptyMigrationCache{},
 		vmbr:               common.NewVMBackupReader(),

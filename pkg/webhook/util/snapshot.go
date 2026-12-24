@@ -20,6 +20,22 @@ import (
 	werror "github.com/harvester/harvester/pkg/webhook/error"
 )
 
+// ValidateBackupSourceVolumes ensures that the VM has at least one disk that can
+// be included in a VM backup or snapshot. A backup without any volume would
+// never become ready.
+func ValidateBackupSourceVolumes(vm *kubevirtv1.VirtualMachine) error {
+	if vm.Spec.Template == nil {
+		return fmt.Errorf("cannot back up VM %s/%s: it has no template", vm.Namespace, vm.Name)
+	}
+	volumes := vm.Spec.Template.Spec.Volumes
+	for i := range volumes {
+		if util.GetVolumeClaimName(&volumes[i]) != "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("cannot back up VM %s/%s: it has no persistentVolumeClaim or dataVolume volumes", vm.Namespace, vm.Name)
+}
+
 func CheckTotalSnapshotSizeOnVM(
 	pvcCache ctlcorev1.PersistentVolumeClaimCache,
 	engineCache ctllonghornv1.EngineCache,
@@ -32,13 +48,13 @@ func CheckTotalSnapshotSizeOnVM(
 	}
 
 	var totalSnapshotUsage int64
-	for _, volume := range vm.Spec.Template.Spec.Volumes {
-		if volume.PersistentVolumeClaim == nil {
+	volumes := vm.Spec.Template.Spec.Volumes
+	for i := range volumes {
+		pvcNamespace := vm.Namespace
+		pvcName := util.GetVolumeClaimName(&volumes[i])
+		if pvcName == "" {
 			continue
 		}
-
-		pvcNamespace := vm.Namespace
-		pvcName := volume.PersistentVolumeClaim.ClaimName
 
 		pvc, err := pvcCache.Get(pvcNamespace, pvcName)
 		if err != nil {

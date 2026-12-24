@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -22,6 +23,7 @@ import (
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
+	backupcommon "github.com/harvester/harvester/pkg/backup/common"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
 )
@@ -226,4 +228,86 @@ func TestStartVMPreservesVMICacheErrors(t *testing.T) {
 			require.ErrorIs(t, err, cacheErr)
 		})
 	}
+}
+
+func TestMapVolumesToRestoredPVCs(t *testing.T) {
+	vmr := &harvesterv1.VirtualMachineRestore{
+		Status: harvesterv1.VirtualMachineRestoreStatus{
+			VolumeRestores: []harvesterv1.VolumeRestore{
+				newVolumeRestore("root", "restored-root"),
+				newVolumeRestore("data", "restored-data"),
+			},
+		},
+	}
+	cloudInit := kubevirtv1.Volume{Name: "cloudinit", VolumeSource: kubevirtv1.VolumeSource{
+		CloudInitNoCloud: &kubevirtv1.CloudInitNoCloudSource{UserData: "data"},
+	}}
+	unrelated := newDataVolume("unrelated", "unrelated-dv", false)
+	spec := &kubevirtv1.VirtualMachineSpec{Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+		Spec: kubevirtv1.VirtualMachineInstanceSpec{Volumes: []kubevirtv1.Volume{
+			newPVCVolume("root", "root-pvc", false),
+			newDataVolume("data", "data-dv", true),
+			cloudInit,
+			unrelated,
+		}},
+	}}
+	original := spec.DeepCopy()
+
+	volumes, err := NewVMRestoreOperatorBuilder().Build().MapVolumesToRestoredPVCs(vmr, spec)
+	require.NoError(t, err)
+	require.Equal(t, []kubevirtv1.Volume{
+		newPVCVolume("root", "restored-root", false),
+		newPVCVolume("data", "restored-data", true),
+		cloudInit,
+		unrelated,
+	}, volumes)
+	require.Equal(t, original, spec)
+}
+
+func TestGetDeletedVolumesIncludesDataVolumes(t *testing.T) {
+	clientset := fake.NewSimpleClientset(&kubevirtv1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "vm"},
+		Spec: kubevirtv1.VirtualMachineSpec{Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+			Spec: kubevirtv1.VirtualMachineInstanceSpec{Volumes: []kubevirtv1.Volume{
+				newPVCVolume("root", "root-pvc", false),
+				newDataVolume("data", "data-dv", false),
+			}},
+		}},
+	})
+	vmro := &vmrestoreOperator{
+		vmCache: fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines),
+		vmbo:    backupcommon.NewVMBackupOperatorBuilder().Build(),
+	}
+	deleted, err := vmro.getDeletedVolumes(&harvesterv1.VirtualMachineBackup{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "backup"},
+		Spec: harvesterv1.VirtualMachineBackupSpec{
+			Source: corev1.TypedLocalObjectReference{Kind: "VirtualMachine", Name: "vm"},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"root-pvc", "data-dv"}, deleted)
+}
+
+func newVolumeRestore(volumeName, pvcName string) harvesterv1.VolumeRestore {
+	return harvesterv1.VolumeRestore{
+		VolumeName: volumeName,
+		PersistentVolumeClaim: harvesterv1.PersistentVolumeClaimSourceSpec{
+			ObjectMeta: metav1.ObjectMeta{Name: pvcName},
+		},
+	}
+}
+
+func newPVCVolume(name, claimName string, hotpluggable bool) kubevirtv1.Volume {
+	return kubevirtv1.Volume{Name: name, VolumeSource: kubevirtv1.VolumeSource{
+		PersistentVolumeClaim: &kubevirtv1.PersistentVolumeClaimVolumeSource{
+			PersistentVolumeClaimVolumeSource: corev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName},
+			Hotpluggable:                      hotpluggable,
+		},
+	}}
+}
+
+func newDataVolume(name, dvName string, hotpluggable bool) kubevirtv1.Volume {
+	return kubevirtv1.Volume{Name: name, VolumeSource: kubevirtv1.VolumeSource{
+		DataVolume: &kubevirtv1.DataVolumeSource{Name: dvName, Hotpluggable: hotpluggable},
+	}}
 }
