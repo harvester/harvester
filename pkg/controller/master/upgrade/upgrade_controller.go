@@ -47,6 +47,7 @@ var (
 	upgradeControllerLock sync.Mutex
 	rke2DrainNodes        = true
 	manifestsToSkip       = []string{"rke2-multus.yaml"}
+	repoInterface         RepoInterface
 )
 
 const (
@@ -86,6 +87,7 @@ const (
 	reenableDeschedulerAddonAnnotation         = "harvesterhci.io/reenable-descheduler-addon"
 	kubevirtWorkloadUpdateMethodsAnnotation    = "harvesterhci.io/kubevirt-workload-update-methods"
 	shutdownVMOnMigrationFailureAnnotation     = "harvesterhci.io/shutdown-vm-on-migration-failure"
+	UpgradeInstructionsAnnotation              = "harvesterhci.io/upgrade-instructions"
 
 	// allowSameVersionFlavorSwitchAnnotation on a Version lets a community
 	// cluster switch to Prime at its current version. Internal use only.
@@ -93,7 +95,8 @@ const (
 
 	defaultImagePreloadConcurrency = 1
 
-	vmReady condition.Cond = "Ready"
+	vmReady           condition.Cond = "Ready"
+	skipImagesMessage                = "skipping images due to instructions"
 )
 
 // upgradeHandler Creates Plan CRDs to trigger upgrades
@@ -148,8 +151,18 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 	upgradeControllerLock.Lock()
 	defer upgradeControllerLock.Unlock()
 
-	repo := NewUpgradeRepo(h.ctx, upgrade, h)
+	// lookup custom upggradeInstructions from the annotations
+	// these can be used to skip specific steps in the upgrade path if needed
+	upgradeInstructions := &harvesterv1.Instructions{}
+	if val, ok := upgrade.Annotations[UpgradeInstructionsAnnotation]; ok {
+		err := json.Unmarshal([]byte(val), upgradeInstructions)
+		if err != nil {
+			return nil, fmt.Errorf("Failed to parse upgrade instructions: %v", err)
+		}
+	}
+	logrus.Debugf("found upgrade instructions %v", upgradeInstructions)
 
+	// no UpgradeCompleted condition, so initialize the upgrade
 	if harvesterv1.UpgradeCompleted.GetStatus(upgrade) == "" {
 		logrus.Infof("Initialize upgrade %s/%s", upgrade.Namespace, upgrade.Name)
 
@@ -158,6 +171,7 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		}
 
 		toUpdate := upgrade.DeepCopy()
+		// set UpgradeCompleted to unknown
 		initStatus(toUpdate)
 
 		if !upgrade.Spec.LogEnabled {
@@ -183,6 +197,7 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		return h.checkLogReadyCondition(upgrade)
 	}
 
+	// Upgrade has been initialized as UpgradeCompleted is Unknown and ImageReady is not set
 	if harvesterv1.UpgradeCompleted.IsUnknown(upgrade) && harvesterv1.ImageReady.GetStatus(upgrade) == "" {
 		logrus.Info("Creating upgrade repo image")
 		toUpdate := upgrade.DeepCopy()
@@ -194,7 +209,8 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 				return h.upgradeClient.Update(toUpdate)
 			}
 
-			image, err := repo.CreateImageFromISO(version.Spec.ISOURL, version.Spec.ISOChecksum)
+			// changed to repoInterface based implementation to simplify unit tests
+			image, err := repoInterface.CreateImageFromISO(version.Spec.ISOURL, version.Spec.ISOChecksum, upgrade)
 			if err != nil && apierrors.IsAlreadyExists(err) {
 				image, err = h.vmImageClient.Get(harvesterSystemNamespace, upgrade.Name, metav1.GetOptions{})
 				if err != nil {
@@ -208,7 +224,7 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 			}
 			toUpdate.Status.ImageID = fmt.Sprintf("%s/%s", image.Namespace, image.Name)
 		} else {
-			image, err := repo.GetImage(upgrade.Spec.Image)
+			image, err := repoInterface.GetImage(upgrade.Spec.Image)
 			if err != nil {
 				setUpgradeCompletedCondition(toUpdate, StateFailed, corev1.ConditionFalse, err.Error(), "")
 				return h.upgradeClient.Update(toUpdate)
@@ -267,13 +283,13 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 			return h.upgradeClient.Update(latest)
 		}
 
-		vm, errVM := h.vmCache.Get(repo.GetVMNamespace(), repo.GetVMName())
-		_, errDeployment := h.deploymentCache.Get(repo.GetVMNamespace(), repo.GetVMName())
+		vm, errVM := h.vmCache.Get(repoInterface.GetVMNamespace(), repoInterface.GetVMName(upgrade))
+		_, errDeployment := h.deploymentCache.Get(repoInterface.GetVMNamespace(), repoInterface.GetVMName(upgrade))
 		if errVM != nil && !apierrors.IsNotFound(errVM) {
-			return nil, fmt.Errorf("failed to get repo VM %s/%s from cache: %w", repo.GetVMNamespace(), repo.GetVMName(), errVM)
+			return nil, fmt.Errorf("failed to get repo VM %s/%s from cache: %w", repoInterface.GetVMNamespace(), repoInterface.GetVMName(upgrade), errVM)
 		}
 		if errDeployment != nil && !apierrors.IsNotFound(errDeployment) {
-			return nil, fmt.Errorf("failed to get repo deployment %s/%s from cache: %w", repo.GetVMNamespace(), repo.GetVMName(), errDeployment)
+			return nil, fmt.Errorf("failed to get repo deployment %s/%s from cache: %w", repoInterface.GetVMNamespace(), repoInterface.GetVMName(upgrade), errDeployment)
 		}
 
 		// Check if both VM and Deployment are missing for backward compatibility:
@@ -283,7 +299,7 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		vmNotFound := errVM != nil && apierrors.IsNotFound(errVM)
 		deploymentNotFound := errDeployment != nil && apierrors.IsNotFound(errDeployment)
 		if vmNotFound && deploymentNotFound {
-			return nil, fmt.Errorf("both repo VM and Deployment %s/%s not found", repo.GetVMNamespace(), repo.GetVMName())
+			return nil, fmt.Errorf("both repo VM and Deployment %s/%s not found", repoInterface.GetVMNamespace(), repoInterface.GetVMName(upgrade))
 		}
 
 		if !vmNotFound && !vmReady.IsTrue(vm) {
@@ -294,7 +310,7 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 			}
 		}
 
-		if err := h.cleanupImages(upgrade, repo); err != nil {
+		if err := h.cleanupImages(upgrade, repoInterface); err != nil {
 			logrus.Warningf("Failed to cleanup images: %s", err.Error())
 			toUpdate := upgrade.DeepCopy()
 			if toUpdate.Annotations == nil {
@@ -333,10 +349,11 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		return h.upgradeClient.Update(latest)
 	}
 
+	// Upgrade is initalized, ImageReady condition is true and Repo has not been provisioned
 	if harvesterv1.ImageReady.IsTrue(upgrade) && harvesterv1.RepoProvisioned.GetStatus(upgrade) == "" {
 		logrus.Info("Starting upgrade repo")
 		toUpdate := upgrade.DeepCopy()
-		if err := repo.Bootstrap(); err != nil && !apierrors.IsAlreadyExists(err) {
+		if err := repoInterface.Bootstrap(upgrade); err != nil && !apierrors.IsAlreadyExists(err) {
 			setUpgradeCompletedCondition(toUpdate, StateFailed, corev1.ConditionFalse, err.Error(), "")
 			return h.upgradeClient.Update(toUpdate)
 		}
@@ -345,7 +362,9 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		return h.upgradeClient.Update(toUpdate)
 	}
 
+	// Upgrade is initialized and Repo is provisioned, prepare nodes
 	if harvesterv1.RepoProvisioned.IsTrue(upgrade) && harvesterv1.NodesPrepared.GetStatus(upgrade) == "" {
+		logrus.Debugf("evaluating nodes prepare logic")
 		toUpdate := upgrade.DeepCopy()
 		singleNode, err := h.isSingleNodeCluster()
 		if err != nil {
@@ -362,7 +381,7 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		}
 		var repoInfo *repoinfo.RepoInfo
 		if err := retry.OnError(backoff, util.IsRetriableNetworkError, func() error {
-			repoInfo, err = repo.getInfo()
+			repoInfo, err = repoInterface.getInfo(upgrade)
 			if err != nil {
 				logrus.Warnf("Repo info retrieval failed with: %s", err)
 				return err
@@ -388,7 +407,8 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 			return h.upgradeClient.Update(toUpdate)
 		}
 
-		return h.prepareNodesForUpgrade(toUpdate, repoInfoStr)
+		// reviewUpgradeInstructions and skip image preloading if needed
+		return h.prepareNodesForUpgrade(toUpdate, repoInfoStr, upgradeInstructions)
 	}
 
 	if harvesterv1.NodesPrepared.IsTrue(upgrade) && harvesterv1.SystemServicesUpgraded.GetStatus(upgrade) == "" {
@@ -396,6 +416,13 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		repoInfo, err := getCachedRepoInfo(upgrade)
 		if err != nil {
 			setUpgradeCompletedCondition(toUpdate, StateFailed, corev1.ConditionFalse, err.Error(), "")
+			return h.upgradeClient.Update(toUpdate)
+		}
+
+		// UpgradeInstructions requested to skip manifests
+		if upgradeInstructions.SkipManifests {
+			toUpdate.Labels[upgradeStateLabel] = StateUpgradingSystemServices
+			setHelmChartUpgradeStatus(toUpdate, corev1.ConditionTrue, "", "manifests skipped due to instructions")
 			return h.upgradeClient.Update(toUpdate)
 		}
 
@@ -407,13 +434,24 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		return h.upgradeClient.Update(toUpdate)
 	}
 
+	// SystemServices are upgrade, proceed with RKE2 upgrade
 	if harvesterv1.SystemServicesUpgraded.IsTrue(upgrade) && harvesterv1.NodesUpgraded.GetStatus(upgrade) == "" {
+		toUpdate := upgrade.DeepCopy()
+		// if RKE2 and OS upgrades are skipped then we just mark the upgrade as completed
+		if upgradeInstructions.SkipHarvesterOS && upgradeInstructions.SkipRKE2 {
+			// ensure NodesUpgraded is marked as complete with correct reason
+			// upgrade is marked as completed
+			logrus.Debugf("Skipping RKE2 and OS upgrade")
+			harvesterv1.NodesUpgraded.SetStatus(toUpdate, "True")
+			markComplete(toUpdate)
+			return h.upgradeClient.Update(toUpdate)
+		}
+
 		info, err := getCachedRepoInfo(upgrade)
 		if err != nil {
 			return nil, err
 		}
 
-		toUpdate := upgrade.DeepCopy()
 		singleNodeName := upgrade.Status.SingleNode
 		if singleNodeName != "" {
 			if upgrade.Status.NodeStatuses[singleNodeName].State == nodeStateUpgradePaused {
@@ -533,8 +571,8 @@ func (h *upgradeHandler) ensureSkipManifestPlanCompleted(upgrade *harvesterv1.Up
 	return true, nil
 }
 
-func (h *upgradeHandler) cleanupImages(upgrade *harvesterv1.Upgrade, repo *Repo) error {
-	toBePurgedImageList, err := repo.getImagesDiffList()
+func (h *upgradeHandler) cleanupImages(upgrade *harvesterv1.Upgrade, repo RepoInterface) error {
+	toBePurgedImageList, err := repo.getImagesDiffList(upgrade)
 	if err != nil {
 		return err
 	}
@@ -555,8 +593,8 @@ func (h *upgradeHandler) cleanupImages(upgrade *harvesterv1.Upgrade, repo *Repo)
 
 func (h *upgradeHandler) cleanup(upgrade *harvesterv1.Upgrade, cleanJobs bool) (*harvesterv1.Upgrade, error) {
 	// delete repo related resources like vm, image and service
-	repo := NewUpgradeRepo(h.ctx, upgrade, h)
-	if err := repo.Cleanup(); err != nil {
+
+	if err := repoInterface.Cleanup(upgrade); err != nil {
 		return nil, err
 	}
 
@@ -993,7 +1031,8 @@ func upgradeEligibilityCheck(upgrade *harvesterv1.Upgrade, allowSameVersionFlavo
 	return true, ""
 }
 
-func (h *upgradeHandler) prepareNodesForUpgrade(upgrade *harvesterv1.Upgrade, repoInfoStr string) (*harvesterv1.Upgrade, error) {
+func (h *upgradeHandler) prepareNodesForUpgrade(upgrade *harvesterv1.Upgrade, repoInfoStr string, upgradeInstructions *harvesterv1.Instructions) (*harvesterv1.Upgrade, error) {
+	logrus.Debugf("preparing nodes for upgrade with instructions %v", upgradeInstructions)
 	upgradeConfig, err := settings.DecodeConfig[settings.UpgradeConfig](settings.UpgradeConfigSet.Get())
 	if err != nil {
 		return upgrade, err
@@ -1009,17 +1048,28 @@ func (h *upgradeHandler) prepareNodesForUpgrade(upgrade *harvesterv1.Upgrade, re
 		return upgrade, err
 	}
 
-	var imagePreloadConcurrency int
-	switch upgradeConfig.PreloadOption.Strategy.Type {
-	case settings.SkipType:
+	skipNodes := func(upgrade *harvesterv1.Upgrade, repoInfoStr string, message string) (*harvesterv1.Upgrade, error) {
 		for _, node := range nodes {
-			setNodeUpgradeStatus(upgrade, node.Name, nodeStateImagesPreloaded, "", "")
+			setNodeUpgradeStatus(upgrade, node.Name, nodeStateImagesPreloaded, "", message)
 		}
 
 		upgrade.Labels[upgradeStateLabel] = StatePreparingNodes
 		upgrade.Status.RepoInfo = repoInfoStr
-		setNodesPreparedCondition(upgrade, corev1.ConditionTrue, "", "")
+		setNodesPreparedCondition(upgrade, corev1.ConditionTrue, "", message)
 		return h.upgradeClient.Update(upgrade)
+	}
+
+	// UpgradeInstructions requested skipping Image preloading as it is likely there
+	// are not actual image updates needed as part of the upgrade
+	if upgradeInstructions.SkipImages {
+		logrus.Info("Skipping image preloading")
+		return skipNodes(upgrade, repoInfoStr, skipImagesMessage)
+	}
+
+	var imagePreloadConcurrency int
+	switch upgradeConfig.PreloadOption.Strategy.Type {
+	case settings.SkipType:
+		return skipNodes(upgrade, repoInfoStr, "")
 	case settings.SequentialType:
 		imagePreloadConcurrency = defaultImagePreloadConcurrency
 	case settings.ParallelType:
