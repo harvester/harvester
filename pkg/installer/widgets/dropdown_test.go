@@ -25,16 +25,14 @@ func TestDropDownOnSelect(t *testing.T) {
 
 func TestDropDownInputOffset(t *testing.T) {
 	testCases := []struct {
-		name         string
-		content      string
-		inputPadding int
-		want         int
+		name    string
+		content string
+		want    int
 	}{
 		{
-			name:         "long label keeps the requested gap before the selector",
-			content:      "Longhorn default disk",
-			inputPadding: 4,
-			want:         len("Longhorn default disk") + 1 + 4,
+			name:    "long label pushes the selector past the label",
+			content: "Longhorn default disk",
+			want:    len("Longhorn default disk") + 1,
 		},
 		{
 			name:    "short label retains the standard selector alignment",
@@ -46,8 +44,7 @@ func TestDropDownInputOffset(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			dropdown := &DropDown{
-				Panel:        &Panel{Content: testCase.content},
-				InputPadding: testCase.inputPadding,
+				Panel: &Panel{Content: testCase.content},
 			}
 
 			assert.Equal(t, testCase.want, dropdown.inputOffset())
