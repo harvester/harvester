@@ -146,6 +146,9 @@ func (v *virtualMachineBackupValidator) validateStandardBackup(vmb *v1beta1.Virt
 			fmt.Sprintf("cannot back up VM %s/%s: disk %s is shareable and may be written by multiple VMs concurrently", vm.Namespace, vm.Name, diskName),
 			fieldSourceName)
 	}
+	if err := webhookutil.ValidateBackupSourceVolumes(vm); err != nil {
+		return werror.NewInvalidError(err.Error(), fieldSourceName)
+	}
 	if err := v.checkBackupVolumes(vm, v.vmbr.GetType(vmb)); err != nil {
 		return werror.NewInvalidError(err.Error(), fieldSourceName)
 	}
