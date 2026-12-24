@@ -32,6 +32,7 @@ func init() {
 
 type Interface interface {
 	CDI() CDIController
+	CDIConfig() CDIConfigController
 	DataVolume() DataVolumeController
 	StorageProfile() StorageProfileController
 	VolumeImportSource() VolumeImportSourceController
@@ -49,6 +50,10 @@ type version struct {
 
 func (v *version) CDI() CDIController {
 	return generic.NewNonNamespacedController[*v1beta1.CDI, *v1beta1.CDIList](schema.GroupVersionKind{Group: "cdi.kubevirt.io", Version: "v1beta1", Kind: "CDI"}, "cdis", v.controllerFactory)
+}
+
+func (v *version) CDIConfig() CDIConfigController {
+	return generic.NewNonNamespacedController[*v1beta1.CDIConfig, *v1beta1.CDIConfigList](schema.GroupVersionKind{Group: "cdi.kubevirt.io", Version: "v1beta1", Kind: "CDIConfig"}, "cdiconfigs", v.controllerFactory)
 }
 
 func (v *version) DataVolume() DataVolumeController {
