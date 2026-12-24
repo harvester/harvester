@@ -2,8 +2,12 @@ package console
 
 import (
 	"fmt"
+	"math"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -204,6 +208,52 @@ func getNICState(name string) int {
 		return NICStateLowerDown
 	}
 	return NICStateUP
+}
+
+// sysClassNetPath is a variable so tests can point it at a fake sysfs tree.
+var sysClassNetPath = "/sys/class/net"
+
+// getNICSpeed returns the negotiated link speed of a NIC in Mb/s, as reported
+// by the kernel in /sys/class/net/<name>/speed. It returns 0 when the speed is
+// unknown: the link has no carrier, the driver does not report a speed (some
+// virtual NICs), or the file cannot be read.
+func getNICSpeed(name string) int {
+	// #nosec G304 -- sysfs path built from a kernel interface name
+	b, err := os.ReadFile(filepath.Join(sysClassNetPath, name, "speed"))
+	if err != nil {
+		return 0
+	}
+	speed, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	// The kernel reports SPEED_UNKNOWN as -1; some drivers print it unsigned.
+	if err != nil || speed <= 0 || speed >= math.MaxUint32 {
+		return 0
+	}
+	return int(speed)
+}
+
+// formatLinkSpeed renders a speed in Mb/s the way NIC vendors label ports,
+// for example "100 Mb/s", "2.5 Gb/s" or "25 Gb/s". It returns an empty string
+// for an unknown (zero) speed.
+func formatLinkSpeed(mbps int) string {
+	switch {
+	case mbps <= 0:
+		return ""
+	case mbps < 1000:
+		return fmt.Sprintf("%d Mb/s", mbps)
+	case mbps%1000 == 0:
+		return fmt.Sprintf("%d Gb/s", mbps/1000)
+	default:
+		return strconv.FormatFloat(float64(mbps)/1000, 'f', -1, 64) + " Gb/s"
+	}
+}
+
+// nicOptionText builds the label of a NIC in the management interface
+// drop-down: name, MAC address, link state and, when known, link speed.
+func nicOptionText(name, mac, state string, speedMbps int) string {
+	if speed := formatLinkSpeed(speedMbps); speed != "" {
+		return fmt.Sprintf("%s(%s, %s, %s)", name, mac, state, speed)
+	}
+	return fmt.Sprintf("%s(%s, %s)", name, mac, state)
 }
 
 func getManagementInterfaceName(mgmtInterface config.Network) string {
