@@ -29,7 +29,6 @@ func Mutation(clients *clients.Clients, options *config.Options, crdExists bool)
 	nadCache := clients.CNIFactory.K8s().V1().NetworkAttachmentDefinition().Cache()
 	nodeCache := clients.CoreFactory.Core().V1().Node().Cache()
 	vmBackupCache := clients.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineBackup().Cache()
-	pvcCache := clients.Core.PersistentVolumeClaim().Cache()
 	imageController := clients.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineImage()
 	vmImgCache := imageController.Cache()
 	vmCache := clients.KubevirtFactory.Kubevirt().V1().VirtualMachine().Cache()
@@ -43,7 +42,7 @@ func Mutation(clients *clients.Clients, options *config.Options, crdExists bool)
 		return nil, nil, err
 	}
 	mutators := []types.Mutator{
-		persistentvolumeclaim.NewMutator(pvcCache, vmImgCache),
+		persistentvolumeclaim.NewMutator(storageClassCache, vmImgCache),
 		pod.NewMutator(settingCache),
 		templateversion.NewMutator(),
 		upgrade.NewMutator(nodeCache, settingCache),
