@@ -34,6 +34,7 @@ func Mutation(clients *clients.Clients, options *config.Options, crdExists bool)
 	vmImgCache := imageController.Cache()
 	vmCache := clients.KubevirtFactory.Kubevirt().V1().VirtualMachine().Cache()
 	kubevirtCache := clients.KubevirtFactory.Kubevirt().V1().KubeVirt().Cache()
+	shareManagerCache := clients.LonghornFactory.Longhorn().V1beta2().ShareManager().Cache()
 	var kubeovnSubnetCache ctlkubeovnv1.SubnetCache
 	if crdExists {
 		kubeovnSubnetCache = clients.KubeovnFactory.Kubeovn().V1().Subnet().Cache()
@@ -44,7 +45,7 @@ func Mutation(clients *clients.Clients, options *config.Options, crdExists bool)
 	}
 	mutators := []types.Mutator{
 		persistentvolumeclaim.NewMutator(pvcCache, vmImgCache),
-		pod.NewMutator(settingCache),
+		pod.NewMutator(settingCache, shareManagerCache),
 		templateversion.NewMutator(),
 		upgrade.NewMutator(nodeCache, settingCache),
 		virtualmachine.NewMutator(settingCache, nadCache, kubevirtCache, kubeovnSubnetCache),
