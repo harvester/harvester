@@ -157,6 +157,9 @@ func (c *Console) doRun() error {
 
 	// installModeBoot is used to control options in layoutInstall
 	if c.config.Install.Mode == config.ModeInstall {
+		if err := config.ReconcileInstallDisks(c.context, defaultHarvesterConfig, c.config); err != nil {
+			return fmt.Errorf("verify installed disks: %w", err)
+		}
 		logrus.Info("harvester already installed")
 		alreadyInstalled = true
 		c.config.Install.Mode = ""
