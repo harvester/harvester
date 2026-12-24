@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/tools/cache"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	"github.com/harvester/harvester/pkg/util"
@@ -27,9 +28,10 @@ const (
 
 // The handler adds the AnnotationMigrationUID annotation to the VMI when vmim starts.
 // And also adjusts the ResourceQuota per vmim phase
-func (h *Handler) OnVmimChanged(_ string, vmim *kubevirtv1.VirtualMachineInstanceMigration) (*kubevirtv1.VirtualMachineInstanceMigration, error) {
+func (h *Handler) OnVmimChanged(key string, vmim *kubevirtv1.VirtualMachineInstanceMigration) (*kubevirtv1.VirtualMachineInstanceMigration, error) {
 	if vmim == nil {
-		return nil, nil
+		// the migration is gone; let the VMI handler reset any migration state that still points at it
+		return nil, h.enqueueVMIsWithMigrationState(key)
 	}
 
 	vmi, err := h.vmiCache.Get(vmim.Namespace, vmim.Spec.VMIName)
@@ -46,6 +48,13 @@ func (h *Handler) OnVmimChanged(_ string, vmim *kubevirtv1.VirtualMachineInstanc
 	phase := vmim.Status.Phase
 	// debug log shows, after vmim was deleted, the OnChange here may be called two times
 	logrus.Debugf("syncing vmim %s/%s/%s phase %v abortRequested %v deleted %t", vmim.Namespace, vmim.Name, vmi.Name, phase, abortRequested, vmim.DeletionTimestamp != nil)
+
+	// A migration that is deleted before it finishes (for example, when a storage migration is cancelled)
+	// never reaches Failed or Succeeded. Clean up its state here, otherwise the VMI keeps the migration
+	// annotations and the VM looks like it is still migrating.
+	if vmim.DeletionTimestamp != nil {
+		return h.handleDeletedMigration(vmi, vmim)
+	}
 
 	switch phase {
 	case kubevirtv1.MigrationPhaseUnset:
@@ -107,6 +116,83 @@ func (h *Handler) handleFinishedMigration(vmi *kubevirtv1.VirtualMachineInstance
 		return nil, err
 	}
 	return vmim, nil
+}
+
+// enqueueVMIsWithMigrationState enqueues the VMIs in the namespace of a removed migration that still
+// carry a migration state, so resetOrphanedMigrationState can check them
+func (h *Handler) enqueueVMIsWithMigrationState(key string) error {
+	if h.vmiController == nil {
+		return nil
+	}
+	namespace, _, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil {
+		return nil
+	}
+	vmis, err := h.vmiCache.List(namespace, labels.Everything())
+	if err != nil {
+		return err
+	}
+	for _, vmi := range vmis {
+		if vmi.Annotations[util.AnnotationMigrationUID] != "" {
+			h.vmiController.Enqueue(vmi.Namespace, vmi.Name)
+		}
+	}
+	return nil
+}
+
+// when vmim is deleted
+func (h *Handler) handleDeletedMigration(vmi *kubevirtv1.VirtualMachineInstance, vmim *kubevirtv1.VirtualMachineInstanceMigration) (*kubevirtv1.VirtualMachineInstanceMigration, error) {
+	finished := vmim.Status.Phase == kubevirtv1.MigrationFailed || vmim.Status.Phase == kubevirtv1.MigrationSucceeded
+	annotatedUID := vmi.Annotations[util.AnnotationMigrationUID]
+
+	// the annotations belong to another migration, leave them alone
+	if annotatedUID != "" && annotatedUID != string(vmim.UID) {
+		return vmim, nil
+	}
+
+	if finished {
+		// An empty annotation means the VMI handler already cleared it when the migration completed, possibly
+		// before the quota was restored. Restoring is safe to repeat: it only removes the entry of this VMI if present.
+		return h.handleFinishedMigration(vmi, vmim)
+	}
+
+	// no annotation and the migration is not finished: there is no state to clean up
+	if annotatedUID == "" {
+		return vmim, nil
+	}
+
+	// KubeVirt keeps aborting a migration that was handed off to the source node after the vmim is deleted.
+	// Keep the state and the quota until the migration reaches Failed or Succeeded.
+	if isMigrationHandedOff(vmi, vmim) {
+		logrus.Debugf("vmim %s/%s was deleted in phase %s but is handed off, keep the migration state of vmi %s until it finishes", vmim.Namespace, vmim.Name, vmim.Status.Phase, vmi.Name)
+		return vmim, nil
+	}
+
+	// restoreResourceQuota only acts on finished migrations, but the quota was already scaled when the migration was pending
+	if exist, err := h.isNamespaceManagedByResourceQuota(vmi.Namespace); err != nil {
+		return nil, fmt.Errorf("failed to check if the namespace is managed by the resource quota: %w", err)
+	} else if exist {
+		if err := h.restoreResourceQuotaWithVMI(vmi); err != nil {
+			return nil, fmt.Errorf("failed to restore resource quota of deleted vmim %s/%s: %w", vmim.Namespace, vmim.Name, err)
+		}
+	}
+
+	if err := h.resetHarvesterMigrationStateInVmiAndSyncVM(vmi); err != nil {
+		return nil, fmt.Errorf("failed to reset migration state of vmi %s/%s after vmim %s was deleted: %w", vmi.Namespace, vmi.Name, vmim.Name, err)
+	}
+
+	logrus.Infof("vmim %s/%s was deleted in phase %s, reset the migration state of vmi %s", vmim.Namespace, vmim.Name, vmim.Status.Phase, vmi.Name)
+	return vmim, nil
+}
+
+// isMigrationHandedOff reports whether KubeVirt has handed the migration to the source node. In that case
+// a deleted vmim is aborted by the source and only becomes final after the abort finishes.
+func isMigrationHandedOff(vmi *kubevirtv1.VirtualMachineInstance, vmim *kubevirtv1.VirtualMachineInstanceMigration) bool {
+	if vmim.Status.Phase == kubevirtv1.MigrationRunning {
+		return true
+	}
+	state := vmi.Status.MigrationState
+	return state != nil && state.MigrationUID == vmim.UID && !state.Completed
 }
 
 func (h *Handler) setVmiMigrationUIDAnnotation(vmi *kubevirtv1.VirtualMachineInstance, UID string, state string) error {
