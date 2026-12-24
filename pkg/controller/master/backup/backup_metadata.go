@@ -4,22 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"reflect"
 	"time"
 
 	"github.com/longhorn/backupstore"
+	"github.com/longhorn/backupstore/backupbackingimage"
 	// Although we don't use following drivers directly, we need to import them to register drivers.
 	// NFS Ref: https://github.com/longhorn/backupstore/blob/3912081eb7c5708f0027ebbb0da4934537eb9d72/nfs/nfs.go#L47-L51
 	// S3 Ref: https://github.com/longhorn/backupstore/blob/3912081eb7c5708f0027ebbb0da4934537eb9d72/s3/s3.go#L33-L37
 	_ "github.com/longhorn/backupstore/nfs" //nolint
 	_ "github.com/longhorn/backupstore/s3"  //nolint
+	lhv1 "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
+	longhorntypes "github.com/longhorn/longhorn-manager/types"
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	ctlstoragev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/storage/v1"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -67,6 +71,7 @@ type MetadataHandler struct {
 	secretCache                     ctlcorev1.SecretCache
 	longhornBackupCache             ctllonghornv1.BackupCache
 	longhornBackupBackingImageCache ctllonghornv1.BackupBackingImageCache
+	backingImageCache               ctllonghornv1.BackingImageCache
 	settings                        ctlharvesterv1.SettingController
 	vmBackups                       ctlharvesterv1.VirtualMachineBackupClient
 	vmBackupCache                   ctlharvesterv1.VirtualMachineBackupCache
@@ -85,6 +90,7 @@ func RegisterBackupMetadata(ctx context.Context, management *config.Management, 
 	secrets := management.CoreFactory.Core().V1().Secret()
 	longhornBackups := management.LonghornFactory.Longhorn().V1beta2().Backup()
 	longhornBackupBackingImages := management.LonghornFactory.Longhorn().V1beta2().BackupBackingImage()
+	backingImages := management.LonghornFactory.Longhorn().V1beta2().BackingImage()
 	vms := management.VirtFactory.Kubevirt().V1().VirtualMachine()
 	storageClass := management.StorageFactory.Storage().V1().StorageClass()
 
@@ -101,6 +107,7 @@ func RegisterBackupMetadata(ctx context.Context, management *config.Management, 
 		secretCache:                     secrets.Cache(),
 		longhornBackupCache:             longhornBackups.Cache(),
 		longhornBackupBackingImageCache: longhornBackupBackingImages.Cache(),
+		backingImageCache:               backingImages.Cache(),
 		settings:                        settings,
 		vmBackups:                       vmBackups,
 		vmBackupCache:                   vmBackups.Cache(),
@@ -142,11 +149,12 @@ func (h *MetadataHandler) OnBackupTargetChange(_ string, setting *harvesterv1.Se
 		"target.type":     target.Type,
 		"target.endpoint": target.Endpoint,
 	})
+
 	contextLogger.Info("start syncing vm image metadata...")
-	if err = h.syncVMImage(target); err != nil {
-		contextLogger.WithError(err).Errorf("can't sync vm image metadata")
-		h.settings.EnqueueAfter(setting.Name, 5*time.Second)
-		return nil, nil
+	imageErr := h.syncVMImage(target)
+	if imageErr != nil {
+		// Backups that don't depend on the failed images must still sync.
+		contextLogger.WithError(imageErr).Errorf("can't sync vm image metadata")
 	}
 
 	contextLogger.Info("start syncing vm backup metadata...")
@@ -159,6 +167,11 @@ func (h *MetadataHandler) OnBackupTargetChange(_ string, setting *harvesterv1.Se
 	contextLogger.Info("check existing vm backup...")
 	if err = h.checkExistingVMBackup(target); err != nil {
 		contextLogger.WithError(err).Errorf("can't check existing vm backup")
+		h.settings.EnqueueAfter(setting.Name, 5*time.Second)
+		return nil, nil
+	}
+
+	if imageErr != nil {
 		h.settings.EnqueueAfter(setting.Name, 5*time.Second)
 		return nil, nil
 	}
@@ -239,85 +252,156 @@ func (h *MetadataHandler) syncVMImage(target *settings.BackupTarget) error {
 		return err
 	}
 
+	backups, err := loadAllVMBackupMetadata(bsDriver)
+	if err != nil {
+		return err
+	}
+
 	namespaceFolders, err := bsDriver.List(filepath.Join(backuputil.VMImageMetadataFolderPath))
 	if err != nil {
 		return err
 	}
 
+	var syncErrors []error
 	for _, namespaceFolder := range namespaceFolders {
-		fileNames, err := bsDriver.List(filepath.Join(backuputil.VMImageMetadataFolderPath, namespaceFolder))
-		if err != nil {
-			return err
-		}
-		for _, fileName := range fileNames {
-			imageMetadata, err := loadVMImageMetadataInBackupTarget(filepath.Join(backuputil.VMImageMetadataFolderPath, namespaceFolder, fileName), bsDriver)
-			if err != nil {
-				return err
-			}
-			if imageMetadata.Namespace == "" {
-				imageMetadata.Namespace = metav1.NamespaceDefault
-			}
-			if !h.checkBackupBackingImageExist(imageMetadata) {
-				continue
-			}
-			if err := h.createVMImageIfNotExist(*imageMetadata); err != nil {
-				return err
-			}
+		folderPath := filepath.Join(backuputil.VMImageMetadataFolderPath, namespaceFolder)
+		if err := h.syncVMImagesFromFolder(folderPath, bsDriver, backups); err != nil {
+			syncErrors = append(syncErrors, err)
 		}
 	}
-	return nil
+	return errors.Join(syncErrors...)
 }
 
-func (h *MetadataHandler) checkBackupBackingImageExist(imageMetadata *VirtualMachineImageMetadata) bool {
-	parsedURL, err := url.Parse(imageMetadata.URL)
+func (h *MetadataHandler) syncVMImagesFromFolder(
+	folderPath string,
+	bsDriver backupstore.BackupStoreDriver,
+	backups []*VirtualMachineBackupMetadata,
+) error {
+	fileNames, err := bsDriver.List(folderPath)
 	if err != nil {
-		logrus.WithError(err).WithFields(logrus.Fields{
-			"namespace": imageMetadata.Namespace,
-			"name":      imageMetadata.Name,
-			"imageURL":  imageMetadata.URL,
-		}).Warn("Skip creating vm image, because the backup URL is invalid")
-		return false
+		return err
 	}
 
-	backingImageName := parsedURL.Query().Get("backingImage")
-	if backingImageName == "" {
-		logrus.WithError(err).WithFields(logrus.Fields{
-			"namespace": imageMetadata.Namespace,
-			"name":      imageMetadata.Name,
-			"imageURL":  imageMetadata.URL,
-		}).Warn("Skip creating vm image, because the backingImage parameter is empty")
-		return false
-	}
-
-	backupBackingImages, err := h.longhornBackupBackingImageCache.List(
-		util.LonghornSystemNamespaceName, labels.NewSelector())
-	if err != nil {
-		logrus.WithError(err).WithFields(logrus.Fields{
-			"namespace": imageMetadata.Namespace,
-			"name":      imageMetadata.Name,
-			"imageURL":  imageMetadata.URL,
-		}).Warn("Skip creating vm image, because the backup backing image is not found")
-		return false
-	}
-	for _, backupBackingImage := range backupBackingImages {
-		if backupBackingImage.Status.BackingImage != backingImageName {
+	var syncErrors []error
+	for _, fileName := range fileNames {
+		filePath := filepath.Join(folderPath, fileName)
+		imageMetadata, err := loadVMImageMetadataInBackupTarget(filePath, bsDriver)
+		if err != nil {
+			syncErrors = append(syncErrors, fmt.Errorf("load VM image metadata %s: %w", filePath, err))
 			continue
 		}
-		if backupBackingImages[0].Status.State == "Completed" {
-			return true
+		if imageMetadata.Namespace == "" {
+			imageMetadata.Namespace = metav1.NamespaceDefault
 		}
-		logrus.WithError(err).WithFields(logrus.Fields{
-			"namespace": imageMetadata.Namespace,
-			"name":      imageMetadata.Name,
-			"imageURL":  imageMetadata.URL,
-		}).Warn("Skip creating vm image, because the backing image is not ready")
-		return false
+		if err := h.restoreMissingVMImage(imageMetadata, backups); err != nil {
+			syncErrors = append(syncErrors, fmt.Errorf("sync VM image metadata %s: %w", filePath, err))
+		}
 	}
-
-	return false
+	return errors.Join(syncErrors...)
 }
 
-func (h *MetadataHandler) createVMImageIfNotExist(imageMetadata VirtualMachineImageMetadata) error {
+func (h *MetadataHandler) restoreMissingVMImage(
+	imageMetadata *VirtualMachineImageMetadata,
+	backups []*VirtualMachineBackupMetadata,
+) error {
+	_, err := h.vmImageCache.Get(imageMetadata.Namespace, imageMetadata.Name)
+	if err == nil {
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	scName, err := resolveImageSC(imageMetadata, backups)
+	if err != nil {
+		return err
+	}
+
+	if scName == "" {
+		// The image metadata is uploaded when its backing image backup
+		// completes, before the VM backup metadata. Wait until a VM backup
+		// references the image so it is created with the StorageClass name
+		// that backup recorded.
+		logrus.WithFields(logrus.Fields{
+			"namespace": imageMetadata.Namespace,
+			"name":      imageMetadata.Name,
+		}).Debug("skip restoring vm image until a vm backup references it")
+		return nil
+	}
+
+	return h.createVMImageIfNotExist(*imageMetadata, scName)
+}
+
+func (h *MetadataHandler) canRestoreImage(image *harvesterv1.VirtualMachineImage) (bool, error) {
+	log := logrus.WithFields(logrus.Fields{"namespace": image.Namespace, "name": image.Name})
+	name, _, err := backupbackingimage.DecodeBackupBackingImageURL(image.Spec.URL)
+	if err != nil {
+		log.Warn("Skipping VM image restore because the backing image backup URL is invalid")
+		return false, nil
+	}
+
+	expected := image.Spec.Checksum
+	if expected == "" {
+		log.Warn("Skipping VM image restore because the metadata has no checksum")
+		return false, nil
+	}
+
+	backup, err := h.findCompletedImageBackup(name)
+	if err != nil || backup == nil {
+		return false, err
+	}
+	if backup.Status.Checksum != expected {
+		log.WithField("backingImage", name).Warn("Backing image backup checksum differs from VM image metadata")
+		return false, nil
+	}
+
+	// A fresh restore has no local backing image yet.
+	bi, err := util.GetBackingImage(h.backingImageCache, image)
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up local backing image for %s/%s: %w", image.Namespace, image.Name, err)
+	}
+	if bi.DeletionTimestamp != nil {
+		return false, nil
+	}
+	if bi.Status.Checksum != expected {
+		log.WithField("backingImage", bi.Name).Warn("Local backing image checksum differs from VM image metadata")
+		return false, nil
+	}
+	return true, nil
+}
+
+func (h *MetadataHandler) findCompletedImageBackup(name string) (*lhv1.BackupBackingImage, error) {
+	backups, err := h.longhornBackupBackingImageCache.List(
+		util.LonghornSystemNamespaceName, labels.Everything(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list backups for backing image %s: %w", name, err)
+	}
+
+	var match *lhv1.BackupBackingImage
+	for _, backup := range backups {
+		if backup.Status.BackingImage != name || backup.DeletionTimestamp != nil {
+			continue
+		}
+		if backup.Status.State != lhv1.BackupStateCompleted {
+			continue
+		}
+		target := backup.Spec.BackupTargetName
+		if target != "" && target != longhorntypes.DefaultBackupTargetName {
+			continue
+		}
+		if match != nil {
+			return nil, fmt.Errorf("multiple completed backups for backing image %s on the default target", name)
+		}
+		match = backup
+	}
+	return match, nil
+}
+
+func (h *MetadataHandler) createVMImageIfNotExist(imageMetadata VirtualMachineImageMetadata, backingImageName string) error {
 	if _, err := h.vmImageCache.Get(imageMetadata.Namespace, imageMetadata.Name); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	} else if err == nil {
@@ -337,11 +421,7 @@ func (h *MetadataHandler) createVMImageIfNotExist(imageMetadata VirtualMachineIm
 		return nil
 	}
 
-	if err := h.createNamespaceIfNotExist(imageMetadata.Namespace); err != nil {
-		return err
-	}
-
-	if _, err := h.vmImages.Create(&harvesterv1.VirtualMachineImage{
+	image := &harvesterv1.VirtualMachineImage{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      imageMetadata.Name,
 			Namespace: imageMetadata.Namespace,
@@ -353,8 +433,17 @@ func (h *MetadataHandler) createVMImageIfNotExist(imageMetadata VirtualMachineIm
 			DisplayName:            imageMetadata.DisplayName,
 			Checksum:               imageMetadata.Checksum,
 			StorageClassParameters: imageMetadata.StorageClassParameters,
+			BackingImageName:       backingImageName,
 		},
-	}); err != nil {
+	}
+	ready, err := h.canRestoreImage(image)
+	if err != nil || !ready {
+		return err
+	}
+	if err := h.createNamespaceIfNotExist(image.Namespace); err != nil {
+		return err
+	}
+	if _, err := h.vmImages.Create(image); err != nil {
 		return err
 	}
 	logrus.WithFields(logrus.Fields{
@@ -502,23 +591,65 @@ func (h *MetadataHandler) checkDependentStorageClassExist(backupMetadata *Virtua
 		if vb.PersistentVolumeClaim.Spec.StorageClassName == nil {
 			continue
 		}
-		if sc, err := h.storageClassCache.Get(*vb.PersistentVolumeClaim.Spec.StorageClassName); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{
-				"namespace":     backupMetadata.Namespace,
-				"name":          backupMetadata.Name,
-				"storageClasss": *vb.PersistentVolumeClaim.Spec.StorageClassName,
-			}).Warn("skip creating vm backup, because the storage class is not found")
+		scName := *vb.PersistentVolumeClaim.Spec.StorageClassName
+		logFields := logrus.Fields{
+			"namespace":     backupMetadata.Namespace,
+			"name":          backupMetadata.Name,
+			"storageClasss": scName,
+		}
+
+		sc, err := h.storageClassCache.Get(scName)
+		if err != nil {
+			logrus.WithError(err).WithFields(logFields).Warn("skip creating vm backup, because the storage class is not found")
 			return false
-		} else if sc.DeletionTimestamp != nil {
-			logrus.WithFields(logrus.Fields{
-				"namespace":     backupMetadata.Namespace,
-				"name":          backupMetadata.Name,
-				"storageClasss": *vb.PersistentVolumeClaim.Spec.StorageClassName,
-			}).Warn("skip creating vm backup, because the storage class is being deleted")
+		}
+		if sc.DeletionTimestamp != nil {
+			logrus.WithFields(logFields).Warn("skip creating vm backup, because the storage class is being deleted")
+			return false
+		}
+
+		reason, err := h.checkImageSCOwner(&vb, sc)
+		if err != nil {
+			logrus.WithError(err).WithFields(logFields).Warn("skip creating vm backup, because the storage class owner can't be checked")
+			return false
+		}
+		if reason != "" {
+			logFields["reason"] = reason
+			logrus.WithFields(logFields).Warn("skip creating vm backup, because the storage class does not match its VM image")
 			return false
 		}
 	}
 	return true
+}
+
+// checkImageSCOwner returns why a volume backup's StorageClass can't be used for
+// the VM image the backup recorded, or "" if it can. It follows the same
+// StorageClass -> BackingImage -> imageId chain as the VM validator, so a backup
+// is listed only when the VM restored from it would be accepted.
+func (h *MetadataHandler) checkImageSCOwner(vb *harvesterv1.VolumeBackup, sc *storagev1.StorageClass) (string, error) {
+	imageID := vb.PersistentVolumeClaim.ObjectMeta.Annotations[util.AnnotationImageID]
+	if imageID == "" || sc.Provisioner != util.CSIProvisionerLonghorn {
+		return "", nil
+	}
+	biName := sc.Parameters[util.LonghornOptionBackingImageName]
+	if biName == "" {
+		return "", nil
+	}
+
+	bi, err := h.backingImageCache.Get(util.LonghornSystemNamespaceName, biName)
+	if apierrors.IsNotFound(err) {
+		return fmt.Sprintf("backing image %s of storage class %s is not found", biName, sc.Name), nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	owner := bi.Annotations[util.AnnotationImageID]
+	if owner != "" && owner != imageID {
+		return fmt.Sprintf("storage class %s belongs to VM image %s, not %s", sc.Name, owner, imageID), nil
+	}
+
+	return "", nil
 }
 
 func (h *MetadataHandler) checkDependentLonghornBackupExist(target *settings.BackupTarget, backupMetadata *VirtualMachineBackupMetadata) bool {
@@ -640,6 +771,129 @@ func loadBackupMetadataInBackupTarget(filePath string, bsDriver backupstore.Back
 		return nil, err
 	}
 	return backupMetadata, nil
+}
+
+// resolveImageSC returns the StorageClass name the VM backups recorded for an
+// image, or "" when no VM backup references the image yet.
+func resolveImageSC(
+	imageMetadata *VirtualMachineImageMetadata,
+	backups []*VirtualMachineBackupMetadata,
+) (string, error) {
+	imageID := imageMetadata.Namespace + "/" + imageMetadata.Name
+	scName, err := findImageSC(imageID, backups)
+	if err != nil || scName == "" {
+		return "", err
+	}
+	if err := rejectSharedImageSC(imageID, scName, backups); err != nil {
+		return "", err
+	}
+	return scName, nil
+}
+
+// findImageSC returns the unique StorageClass name recorded for an image, or "" if none is recorded.
+func findImageSC(imageID string, backups []*VirtualMachineBackupMetadata) (string, error) {
+	var scName string
+	for _, backup := range backups {
+		var err error
+		scName, err = backup.mergeImageSC(imageID, scName)
+		if err != nil {
+			return "", err
+		}
+	}
+	return scName, nil
+}
+
+func (backup *VirtualMachineBackupMetadata) mergeImageSC(imageID, current string) (string, error) {
+	for i := range backup.VolumeBackups {
+		pvc := &backup.VolumeBackups[i].PersistentVolumeClaim
+		name := ptr.Deref(pvc.Spec.StorageClassName, "")
+		if name == "" || pvc.ObjectMeta.Annotations[util.AnnotationImageID] != imageID {
+			continue
+		}
+		if current != "" && current != name {
+			return "", fmt.Errorf(
+				"VM image %s references multiple StorageClass names: %s, %s",
+				imageID, current, name,
+			)
+		}
+		current = name
+	}
+	return current, nil
+}
+
+func rejectSharedImageSC(imageID, scName string, backups []*VirtualMachineBackupMetadata) error {
+	for _, backup := range backups {
+		otherID := backup.findOtherImageUsingSC(imageID, scName)
+		if otherID == "" {
+			continue
+		}
+		return fmt.Errorf(
+			"VM images %s and %s reference the same StorageClass %s",
+			imageID, otherID, scName,
+		)
+	}
+	return nil
+}
+
+func (backup *VirtualMachineBackupMetadata) findOtherImageUsingSC(imageID, scName string) string {
+	for i := range backup.VolumeBackups {
+		pvc := &backup.VolumeBackups[i].PersistentVolumeClaim
+		name := pvc.Spec.StorageClassName
+		if name == nil || *name != scName {
+			continue
+		}
+		otherID := pvc.ObjectMeta.Annotations[util.AnnotationImageID]
+		if otherID != "" && otherID != imageID {
+			return otherID
+		}
+	}
+	return ""
+}
+
+// loadAllVMBackupMetadata reads VM backup metadata from namespace folders.
+func loadAllVMBackupMetadata(bsDriver backupstore.BackupStoreDriver) ([]*VirtualMachineBackupMetadata, error) {
+	namespaceFolders, err := bsDriver.List(vmBackupMetadataFolderPath)
+	if err != nil {
+		return nil, err
+	}
+
+	backups := []*VirtualMachineBackupMetadata{}
+	for _, namespaceFolder := range namespaceFolders {
+		folderPath := filepath.Join(vmBackupMetadataFolderPath, namespaceFolder)
+		if bsDriver.FileExists(folderPath) {
+			continue
+		}
+		folderBackups, err := loadBackupFolder(folderPath, bsDriver)
+		if err != nil {
+			return nil, err
+		}
+		backups = append(backups, folderBackups...)
+	}
+	return backups, nil
+}
+
+func loadBackupFolder(
+	folderPath string,
+	bsDriver backupstore.BackupStoreDriver,
+) ([]*VirtualMachineBackupMetadata, error) {
+	fileNames, err := bsDriver.List(folderPath)
+	if err != nil {
+		return nil, err
+	}
+
+	backups := []*VirtualMachineBackupMetadata{}
+	for _, fileName := range fileNames {
+		filePath := filepath.Join(folderPath, fileName)
+		if !bsDriver.FileExists(filePath) {
+			continue
+		}
+		metadata, err := loadBackupMetadataInBackupTarget(filePath, bsDriver)
+		if err != nil {
+			return nil, err
+		}
+		backups = append(backups, metadata)
+	}
+	return backups, nil
 }
 
 func (h *MetadataHandler) checkExistingVMBackup(target *settings.BackupTarget) error {
