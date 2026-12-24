@@ -108,10 +108,8 @@ func backingImageNameForCreate(image *harvesterv1.VirtualMachineImage) string {
 	return defaultBackingImageName(image)
 }
 
-func GetBackingImage(
-	backingImageCache ctllhv1.BackingImageCache,
-	image *harvesterv1.VirtualMachineImage,
-) (*lhv1beta2.BackingImage, error) {
+// BackingImageNames returns the lookup order for restored, legacy and current images.
+func BackingImageNames(image *harvesterv1.VirtualMachineImage) []string {
 	names := []string{
 		backingImageLegacyName(image),
 		backingImageLegacyNameV2(image),
@@ -120,8 +118,14 @@ func GetBackingImage(
 	if biName, ok := restoreBackingImageName(image); ok {
 		names = append([]string{biName}, names...)
 	}
+	return names
+}
 
-	return getBackingImageByNames(backingImageCache, names...)
+func GetBackingImage(
+	backingImageCache ctllhv1.BackingImageCache,
+	image *harvesterv1.VirtualMachineImage,
+) (*lhv1beta2.BackingImage, error) {
+	return getBackingImageByNames(backingImageCache, BackingImageNames(image)...)
 }
 
 func GetBackingImageName(

@@ -4,16 +4,20 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	fakegenerated "github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
 	"github.com/harvester/harvester/pkg/image/backend"
+	"github.com/harvester/harvester/pkg/image/backingimage"
 	"github.com/harvester/harvester/pkg/image/cdi"
 	"github.com/harvester/harvester/pkg/image/common"
 	"github.com/harvester/harvester/pkg/util"
@@ -25,6 +29,71 @@ const (
 	testImageName = "test-image"
 	testSCName    = "longhorn-test"
 )
+
+type imageQueue struct {
+	fakeclients.VirtualMachineImageClient
+	requeues int
+}
+
+func (q *imageQueue) EnqueueAfter(_, _ string, _ time.Duration) {
+	q.requeues++
+}
+
+func TestVMImageHandler_DelayedImageCaches(t *testing.T) {
+	image := &harvesterv1.VirtualMachineImage{
+		ObjectMeta: metav1.ObjectMeta{Name: testImageName, Namespace: testNamespace, UID: "test-uid"},
+		Spec: harvesterv1.VirtualMachineImageSpec{
+			Backend:                harvesterv1.VMIBackendBackingImage,
+			SourceType:             harvesterv1.VirtualMachineImageSourceTypeUpload,
+			StorageClassParameters: util.GetImageDefaultStorageClassParameters(),
+		},
+	}
+	live := fakegenerated.NewSimpleClientset(image)
+	cache := fakegenerated.NewSimpleClientset()
+	images := fakeclients.VirtualMachineImageClient(live.HarvesterhciV1beta1().VirtualMachineImages)
+	imageCache := fakeclients.VirtualMachineImageCache(live.HarvesterhciV1beta1().VirtualMachineImages)
+	scCache := fakeclients.StorageClassCache(cache.StorageV1().StorageClasses)
+	vmio, err := common.GetVMIOperator(images, imageCache, scCache, http.Client{})
+	require.NoError(t, err)
+	biClient := fakeclients.BackingImageClient(live.LonghornV1beta2().BackingImages)
+	scClient := fakeclients.StorageClassClient(live.StorageV1().StorageClasses)
+	biCache := fakeclients.BackingImageCache(cache.LonghornV1beta2().BackingImages)
+	b := backingimage.GetBackend(t.Context(), scClient, scCache, nil, biClient, biCache,
+		nil, nil, images, imageCache, vmio)
+	queue := &imageQueue{VirtualMachineImageClient: images}
+	h := vmImageHandler{
+		vmio:          vmio,
+		vmiController: queue,
+		backends:      map[harvesterv1.VMIBackend]backend.Backend{harvesterv1.VMIBackendBackingImage: b},
+	}
+
+	initialized, err := h.OnChanged("", image)
+	require.NoError(t, err)
+	require.True(t, vmio.IsInitialized(initialized))
+	bi, err := biClient.Get(util.LonghornSystemNamespaceName, "vmi-test-uid", metav1.GetOptions{})
+	require.NoError(t, err)
+	sc, err := scClient.Get("lh-test-uid", metav1.GetOptions{})
+	require.NoError(t, err)
+
+	// VMImage updates can arrive before either dependent resource reaches its cache.
+	for i, obj := range []runtime.Object{bi, sc} {
+		live.ClearActions()
+		_, err := h.OnChanged("", initialized)
+		require.NoError(t, err)
+		assert.Equal(t, i+1, queue.requeues)
+		assert.NotEmpty(t, live.Actions())
+		for _, action := range live.Actions() {
+			assert.Equal(t, "get", action.GetVerb(), "unexpected write to %s", action.GetResource().Resource)
+		}
+		require.NoError(t, cache.Tracker().Add(obj))
+	}
+
+	live.ClearActions()
+	_, err = h.OnChanged("", initialized)
+	require.NoError(t, err)
+	assert.Empty(t, live.Actions())
+	assert.Equal(t, 2, queue.requeues)
+}
 
 // TestVMImageHandler_OnChanged_UploadImageInitialization tests that an upload-type
 // VMImage enters the initialized state when the DataVolume is not found.
