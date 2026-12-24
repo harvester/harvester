@@ -131,8 +131,8 @@ data:
 
         if [ "$ETCD_STATE" = "true" ]; then
           $KUBECTL taint nodes $HOSTNAME node-role.kubernetes.io/etcd=true:NoExecute --overwrite
-          $KUBECTL patch managedchart harvester -n fleet-local --type=json -p='[{"op":"replace", "path":"/spec/values/replicas", "value": 2}]'
-          $KUBECTL patch managedchart harvester -n fleet-local --type=json -p='[{"op":"replace", "path":"/spec/values/webhook/replicas", "value": 2}]'
+          # One patch for both values: Fleet must not deploy the chart with only one of them set.
+          $KUBECTL patch managedchart harvester -n fleet-local --type=json -p='[{"op":"replace", "path":"/spec/values/replicas", "value": 2}, {"op":"replace", "path":"/spec/values/webhook/replicas", "value": 2}]'
           $KUBECTL annotate --overwrite deployment rancher -n cattle-system management.cattle.io/scale-available="2"
           kickout_longhorn_node $HOSTNAME
           break
