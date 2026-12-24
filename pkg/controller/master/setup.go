@@ -55,6 +55,7 @@ var registerFuncs = []registerFunc{
 	node.MaintainRegister,
 	node.PromoteRegister,
 	node.RemoveRegister,
+	node.LonghornNodeCleanupRegister,
 	node.VolumeDetachRegister,
 	nodedrain.Register,
 	pvc.Register,

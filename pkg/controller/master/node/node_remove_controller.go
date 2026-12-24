@@ -18,9 +18,10 @@ const (
 	nodeRemoveControllerName = "node-remove-controller"
 )
 
-// nodeRemoveHandler force remove machine
+// nodeRemoveHandler force remove machine, and disables scheduling on the Longhorn node of the removed host
 type nodeRemoveHandler struct {
 	machineClient ctlclusterv1.MachineClient
+	lhNodes       longhornNodeWriter
 }
 
 // RemoveRegister registers a controller to remove machine when node is removed
@@ -29,6 +30,7 @@ func RemoveRegister(ctx context.Context, management *config.Management, _ config
 	machineClient := management.ClusterFactory.Cluster().V1beta1().Machine()
 	handler := &nodeRemoveHandler{
 		machineClient: machineClient,
+		lhNodes:       management.LonghornFactory.Longhorn().V1beta2().Node(),
 	}
 
 	nodes.OnRemove(ctx, nodeRemoveControllerName, handler.OnNodeRemoved)
@@ -37,7 +39,15 @@ func RemoveRegister(ctx context.Context, management *config.Management, _ config
 }
 
 func (h *nodeRemoveHandler) OnNodeRemoved(_ string, node *corev1.Node) (*corev1.Node, error) {
-	if node == nil || node.DeletionTimestamp == nil || node.Annotations == nil || node.Annotations[clusterv1.MachineAnnotation] == "" {
+	if node == nil || node.DeletionTimestamp == nil {
+		return node, nil
+	}
+
+	if err := disableLonghornNodeSchedulingForRemoval(h.lhNodes, node.Name); err != nil {
+		return node, err
+	}
+
+	if node.Annotations == nil || node.Annotations[clusterv1.MachineAnnotation] == "" {
 		return node, nil
 	}
 
