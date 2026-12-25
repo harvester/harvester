@@ -266,6 +266,19 @@ preload_rke2_images()
         echo "${description} is ready."
       }
 
+      wait_for_exit()
+      {
+        local pid
+
+        for pid in "$@"
+        do
+          while kill -0 "$pid" 2>/dev/null
+          do
+            sleep 1
+          done
+        done
+      }
+
       inst_tmp=$(mktemp -d -p /usr/local)
       trap "rm -rf $inst_tmp" exit
 
@@ -292,6 +305,7 @@ preload_rke2_images()
         rke2_args+=(--system-default-registry "$rancher_system_default_registry")
       fi
       "$rke2_tmp/bin/rke2" "${rke2_args[@]}" &> /rke2.log &
+      rke2_pid=$!
 
       export PATH=/var/lib/rancher/rke2/bin:$PATH
       export CONTAINERD_ADDRESS=/run/k3s/containerd/containerd.sock
@@ -299,7 +313,12 @@ preload_rke2_images()
       wait_for_containerd_ready "temporary RKE2 containerd"
 
       echo "Stop RKE2 and remove temporary RKE2 files..."
+      # RKE2 and its containerd need time to exit. Until then that containerd still
+      # answers on the socket that the standalone one uses below: the readiness check
+      # would pass, and the image import would break when the old containerd goes away.
+      rke2_containerd_pid=$(pgrep -P "$rke2_pid" -x containerd || true)
       pkill rke2
+      wait_for_exit "$rke2_pid" $rke2_containerd_pid
       rm -f /rke2.log
       rm -f /etc/rancher/rke2/rke2.yaml
       rm -rf /var/lib/rancher/rke2/server
