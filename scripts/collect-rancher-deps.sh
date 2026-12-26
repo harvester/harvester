@@ -1,4 +1,5 @@
-#!/bin/bash -e
+#!/bin/bash
+set -e
 # This script collects the chart and app versions of the Rancher dependencies
 # that Harvester bundles (fleet, fleet-crd, rancher-webhook).
 #
