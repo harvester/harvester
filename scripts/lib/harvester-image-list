@@ -51,7 +51,9 @@ collect_longhorn_image_list() {
     else
         local longhorn_version
         longhorn_version=v$(ls "${harvester_chart_path}/charts" | grep longhorn | sed -e "s/^longhorn-//" -e "s/.tgz$//")
-        curl -sfL "https://raw.githubusercontent.com/longhorn/longhorn/${longhorn_version}/deploy/longhorn-images.txt" >> "${out_file}"
+        local url="https://raw.githubusercontent.com/longhorn/longhorn/${longhorn_version}/deploy/longhorn-images.txt"
+        echo "Reading Longhorn ${longhorn_version} image list: ${url}"
+        curl -fsSL --retry 7 "${url}" >> "${out_file}"
         # longhornio/openshift-origin-oauth-proxy has no multi-arch images and Harvester doesn't need it
         # ref: https://github.com/longhorn/longhorn/issues/8329#issuecomment-2046043895
         sed -i '/longhornio\/openshift-origin-oauth-proxy/d' "${out_file}"
