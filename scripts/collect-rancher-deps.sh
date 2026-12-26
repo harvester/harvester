@@ -70,7 +70,8 @@ fetch_url()
   local url=$1
   local output_file=$2
 
-  curl -fsSL "$url" -o "$output_file"
+  # GitHub sometimes returns a temporary 503; retry with backoff.
+  curl -fsSL --retry 7 "$url" -o "$output_file"
   sleep 0.5 # be gentle to GitHub
 }
 
