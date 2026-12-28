@@ -9,6 +9,7 @@ import (
 
 	yipSchema "github.com/rancher/yip/pkg/schema"
 	"github.com/stretchr/testify/assert"
+	"gopkg.in/yaml.v3"
 
 	"github.com/harvester/harvester/pkg/installer/util"
 )
@@ -411,6 +412,82 @@ func TestBootstrapTemplates_IPFamilyPolicy(t *testing.T) {
 			repoYaml, err := render("rancherd-21-harvester-cluster-repo.yaml", conf)
 			assert.NoError(t, err)
 			assert.Contains(t, repoYaml, tc.want)
+		})
+	}
+}
+
+// TestBootstrapTemplates_HelmChartConfigValues parses the valuesContent of
+// every HelmChartConfig as YAML. yaml.v3 rejects duplicate mapping keys at any
+// level, which Helm would otherwise accept silently, keeping only the last one.
+func TestBootstrapTemplates_HelmChartConfigValues(t *testing.T) {
+	testCases := []struct {
+		name               string
+		ipFamilies         []string
+		wantIPFamilyPolicy string
+	}{
+		{
+			name:               "IPv4-only",
+			ipFamilies:         []string{IPFamilyIPv4},
+			wantIPFamilyPolicy: "SingleStack",
+		},
+		{
+			name:               "dual-stack IPv4+IPv6",
+			ipFamilies:         []string{IPFamilyIPv4, IPFamilyIPv6},
+			wantIPFamilyPolicy: "PreferDualStack",
+		},
+	}
+
+	type helmChartConfigValues struct {
+		Service struct {
+			Spec map[string]string `yaml:"spec"`
+		} `yaml:"service"`
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			conf, err := LoadHarvesterConfig(util.LoadFixture(t, "harvester-config.yaml"))
+			assert.NoError(t, err)
+			conf.Mode = ModeInstall
+			conf.Install.IPFamilies = tc.ipFamilies
+
+			rendered, err := render("rancherd-10-harvester.yaml", conf)
+			assert.NoError(t, err)
+
+			var bootstrap struct {
+				Resources []struct {
+					Kind     string `yaml:"kind"`
+					Metadata struct {
+						Name string `yaml:"name"`
+					} `yaml:"metadata"`
+					Spec struct {
+						ValuesContent string `yaml:"valuesContent"`
+					} `yaml:"spec"`
+				} `yaml:"resources"`
+			}
+			assert.NoError(t, yaml.Unmarshal([]byte(rendered), &bootstrap))
+
+			values := map[string]helmChartConfigValues{}
+			for _, res := range bootstrap.Resources {
+				if res.Kind != "HelmChartConfig" {
+					continue
+				}
+				// Decode into a generic map first: a typed decode skips
+				// undeclared keys without checking them for duplicates.
+				var generic map[string]interface{}
+				assert.NoError(t, yaml.Unmarshal([]byte(res.Spec.ValuesContent), &generic),
+					"invalid valuesContent in HelmChartConfig %s", res.Metadata.Name)
+
+				var v helmChartConfigValues
+				assert.NoError(t, yaml.Unmarshal([]byte(res.Spec.ValuesContent), &v),
+					"invalid valuesContent in HelmChartConfig %s", res.Metadata.Name)
+				values[res.Metadata.Name] = v
+			}
+
+			traefik, ok := values["rke2-traefik"]
+			if assert.True(t, ok, "HelmChartConfig rke2-traefik not found") {
+				assert.Equal(t, "LoadBalancer", traefik.Service.Spec["type"])
+				assert.Equal(t, tc.wantIPFamilyPolicy, traefik.Service.Spec["ipFamilyPolicy"])
+			}
 		})
 	}
 }
