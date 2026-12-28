@@ -795,7 +795,7 @@ func findImageSC(imageID string, backups []*VirtualMachineBackupMetadata) (strin
 	var scName string
 	for _, backup := range backups {
 		var err error
-		scName, err = backup.mergeImageSC(imageID, scName)
+		scName, err = backup.findUniqueSCForImage(imageID, scName)
 		if err != nil {
 			return "", err
 		}
@@ -803,7 +803,7 @@ func findImageSC(imageID string, backups []*VirtualMachineBackupMetadata) (strin
 	return scName, nil
 }
 
-func (backup *VirtualMachineBackupMetadata) mergeImageSC(imageID, current string) (string, error) {
+func (backup *VirtualMachineBackupMetadata) findUniqueSCForImage(imageID, current string) (string, error) {
 	for i := range backup.VolumeBackups {
 		pvc := &backup.VolumeBackups[i].PersistentVolumeClaim
 		name := ptr.Deref(pvc.Spec.StorageClassName, "")
