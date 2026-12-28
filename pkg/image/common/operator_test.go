@@ -5,6 +5,7 @@ import (
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
+	"github.com/harvester/harvester/pkg/util"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
 	"github.com/stretchr/testify/assert"
 	storagev1 "k8s.io/api/storage/v1"
@@ -42,15 +43,15 @@ func TestGetStorageClassName(t *testing.T) {
 			in: input{
 				storageclasses: []*storagev1.StorageClass{
 					{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "lh-abcdefghi-jklmno-pqrstu-123456",
-						},
+						ObjectMeta: metav1.ObjectMeta{Name: "lh-abcdefghi-jklmno-pqrstu-123456"},
+						Parameters: map[string]string{util.LonghornOptionBackingImageName: "vmi-abcdefghi-jklmno-pqrstu-123456"},
 					},
 				},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "abcdefghi-jklmno-pqrstu-123456",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend: harvesterv1.VMIBackendBackingImage,
@@ -64,15 +65,15 @@ func TestGetStorageClassName(t *testing.T) {
 			in: input{
 				storageclasses: []*storagev1.StorageClass{
 					{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "longhorn-image-foobar",
-						},
+						ObjectMeta: metav1.ObjectMeta{Name: "longhorn-image-foobar"},
+						Parameters: map[string]string{util.LonghornOptionBackingImageName: "default-image-foobar"},
 					},
 				},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "abcdefghi-jklmno-pqrstu-123456",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend: harvesterv1.VMIBackendBackingImage,
@@ -87,8 +88,9 @@ func TestGetStorageClassName(t *testing.T) {
 				storageclasses: []*storagev1.StorageClass{},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "abcdefghi-jklmno-pqrstu-123456",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend: harvesterv1.VMIBackendBackingImage,
@@ -103,8 +105,9 @@ func TestGetStorageClassName(t *testing.T) {
 				storageclasses: []*storagev1.StorageClass{},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "abcdefghi-jklmno-pqrstu-123456",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend:    harvesterv1.VMIBackendBackingImage,
@@ -120,15 +123,15 @@ func TestGetStorageClassName(t *testing.T) {
 			in: input{
 				storageclasses: []*storagev1.StorageClass{
 					{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "longhorn-image-foobar",
-						},
+						ObjectMeta: metav1.ObjectMeta{Name: "longhorn-image-foobar"},
+						Parameters: map[string]string{util.LonghornOptionBackingImageName: "default-image-foobar"},
 					},
 				},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "abcdefghi-jklmno-pqrstu-123456",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend:    harvesterv1.VMIBackendBackingImage,
@@ -144,20 +147,19 @@ func TestGetStorageClassName(t *testing.T) {
 			in: input{
 				storageclasses: []*storagev1.StorageClass{
 					{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "lh-06791a48-8d0d-4895-999b-28296f0e1c10",
-						},
+						ObjectMeta: metav1.ObjectMeta{Name: "lh-06791a48-8d0d-4895-999b-28296f0e1c10"},
+						Parameters: map[string]string{util.LonghornOptionBackingImageName: "vmi-06791a48-8d0d-4895-999b-28296f0e1c10"},
 					},
 					{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "longhorn-image-foobar",
-						},
+						ObjectMeta: metav1.ObjectMeta{Name: "longhorn-image-foobar"},
+						Parameters: map[string]string{util.LonghornOptionBackingImageName: "default-image-foobar"},
 					},
 				},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "abcdefghi-jklmno-pqrstu-123456",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend:    harvesterv1.VMIBackendBackingImage,
@@ -174,8 +176,9 @@ func TestGetStorageClassName(t *testing.T) {
 				storageclasses: []*storagev1.StorageClass{},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "abcdefghi-jklmno-pqrstu-123456",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend:          harvesterv1.VMIBackendBackingImage,
@@ -190,15 +193,15 @@ func TestGetStorageClassName(t *testing.T) {
 			in: input{
 				storageclasses: []*storagev1.StorageClass{
 					{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "longhorn-image-foobar",
-						},
+						ObjectMeta: metav1.ObjectMeta{Name: "longhorn-image-foobar"},
+						Parameters: map[string]string{util.LonghornOptionBackingImageName: "default-image-foobar"},
 					},
 				},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "abcdefghi-jklmno-pqrstu-123456",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend:          harvesterv1.VMIBackendBackingImage,
@@ -213,20 +216,19 @@ func TestGetStorageClassName(t *testing.T) {
 			in: input{
 				storageclasses: []*storagev1.StorageClass{
 					{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "lh-06791a48-8d0d-4895-999b-28296f0e1c10",
-						},
+						ObjectMeta: metav1.ObjectMeta{Name: "lh-06791a48-8d0d-4895-999b-28296f0e1c10"},
+						Parameters: map[string]string{util.LonghornOptionBackingImageName: "my-custom-storage-class"},
 					},
 					{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "longhorn-image-foobar",
-						},
+						ObjectMeta: metav1.ObjectMeta{Name: "longhorn-image-foobar"},
+						Parameters: map[string]string{util.LonghornOptionBackingImageName: "default-image-foobar"},
 					},
 				},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "06791a48-8d0d-4895-999b-28296f0e1c10",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "06791a48-8d0d-4895-999b-28296f0e1c10",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend:          harvesterv1.VMIBackendBackingImage,
@@ -245,13 +247,75 @@ func TestGetStorageClassName(t *testing.T) {
 				storageclasses: []*storagev1.StorageClass{},
 				vmi: &harvesterv1.VirtualMachineImage{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: "image-foobar",
-						UID:  "abcdefghi-jklmno-pqrstu-123456",
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
 					},
 					Spec: harvesterv1.VirtualMachineImageSpec{
 						Backend:    harvesterv1.VMIBackendBackingImage,
 						SourceType: harvesterv1.VirtualMachineImageSourceTypeRestore,
 						URL:        "s3://mybucket@pcloud/?backingImage=my-custom-storage-class",
+					},
+				},
+			},
+			ex: output{name: "my-custom-storage-class"},
+		},
+		{
+			desc: "Skip StorageClass longhorn-$NAME of an image in another namespace",
+			in: input{
+				storageclasses: []*storagev1.StorageClass{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "longhorn-image-foobar"},
+						Parameters: map[string]string{util.LonghornOptionBackingImageName: "other-image-foobar"},
+					},
+				},
+				vmi: &harvesterv1.VirtualMachineImage{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
+					},
+					Spec: harvesterv1.VirtualMachineImageSpec{
+						Backend: harvesterv1.VMIBackendBackingImage,
+					},
+				},
+			},
+			ex: output{name: "lh-abcdefghi-jklmno-pqrstu-123456"},
+		},
+		{
+			desc: "Skip StorageClass longhorn-$NAME without backing image",
+			in: input{
+				storageclasses: []*storagev1.StorageClass{
+					{ObjectMeta: metav1.ObjectMeta{Name: "longhorn-static"}},
+				},
+				vmi: &harvesterv1.VirtualMachineImage{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "default",
+						Name:      "static",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
+					},
+					Spec: harvesterv1.VirtualMachineImageSpec{
+						Backend: harvesterv1.VMIBackendBackingImage,
+					},
+				},
+			},
+			ex: output{name: "lh-abcdefghi-jklmno-pqrstu-123456"},
+		},
+		{
+			desc: "Custom name is kept when its StorageClass belongs to something else",
+			in: input{
+				storageclasses: []*storagev1.StorageClass{
+					{ObjectMeta: metav1.ObjectMeta{Name: "my-custom-storage-class"}},
+				},
+				vmi: &harvesterv1.VirtualMachineImage{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "default",
+						Name:      "image-foobar",
+						UID:       "abcdefghi-jklmno-pqrstu-123456",
+					},
+					Spec: harvesterv1.VirtualMachineImageSpec{
+						Backend:          harvesterv1.VMIBackendBackingImage,
+						BackingImageName: "my-custom-storage-class",
 					},
 				},
 			},

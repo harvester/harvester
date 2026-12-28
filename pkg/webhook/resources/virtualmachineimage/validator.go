@@ -11,6 +11,7 @@ import (
 	ctlcdiv1 "github.com/harvester/harvester/pkg/generated/controllers/cdi.kubevirt.io/v1beta1"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
 	ctlkv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
+	ctllhv1 "github.com/harvester/harvester/pkg/generated/controllers/longhorn.io/v1beta2"
 	"github.com/harvester/harvester/pkg/image/backend"
 	"github.com/harvester/harvester/pkg/image/backingimage"
 	"github.com/harvester/harvester/pkg/image/cdi"
@@ -28,12 +29,13 @@ func NewValidator(
 	vmBackupCache ctlharvesterv1.VirtualMachineBackupCache,
 	vmCache ctlkv1.VirtualMachineCache,
 	dvCache ctlcdiv1.DataVolumeCache,
+	biCache ctllhv1.BackingImageCache,
 	sar authorizationv1client.SubjectAccessReviewInterface,
 	vmio common.VMIOperator,
 ) types.Validator {
 
 	vmiv := common.GetVMIValidator(vmiCache, scCache, podCache, pvcCache,
-		vmTemplateVersionCache, vmBackupCache, sar)
+		vmTemplateVersionCache, vmBackupCache, biCache, sar)
 	validators := map[v1beta1.VMIBackend]backend.Validator{
 		v1beta1.VMIBackendBackingImage: backingimage.GetValidator(vmiv, pvcCache),
 		v1beta1.VMIBackendCDI:          cdi.GetValidator(vmiv, pvcCache, vmCache, dvCache),

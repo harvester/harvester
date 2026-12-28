@@ -142,7 +142,7 @@ func TestVirtualMachineImageValidator_Create(t *testing.T) {
 				fakeclients.PodCache(clientset.CoreV1().Pods),
 				nil, nil,
 				fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
-				nil, nil, nil,
+				nil, nil, nil, nil,
 				sar.AuthorizationV1().SubjectAccessReviews(),
 				testVMIOperator(t, clientset),
 			)
@@ -218,7 +218,7 @@ func TestVirtualMachineImageValidator_CreateClone(t *testing.T) {
 					validator := NewValidator(
 						fakeclients.VirtualMachineImageCache(clientset.HarvesterhciV1beta1().VirtualMachineImages),
 						fakeclients.PodCache(clientset.CoreV1().Pods), nil, nil,
-						fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses), nil, nil, nil,
+						fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses), nil, nil, nil, nil,
 						sar.AuthorizationV1().SubjectAccessReviews(),
 						testVMIOperator(t, clientset),
 					)
@@ -235,7 +235,7 @@ func TestImageSecurityParametersAreImmutable(t *testing.T) {
 	validator := NewValidator(
 		fakeclients.VirtualMachineImageCache(clientset.HarvesterhciV1beta1().VirtualMachineImages),
 		fakeclients.PodCache(clientset.CoreV1().Pods), nil, nil,
-		fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses), nil, nil, nil,
+		fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses), nil, nil, nil, nil,
 		fakeclients.AllowedSARClient(),
 		testVMIOperator(t, clientset),
 	)
@@ -421,7 +421,7 @@ func TestDeleteCDIImage(t *testing.T) {
 				fakeclients.DataVolumeCache(func(string) cditype.DataVolumeInterface {
 					return clientset.CdiV1beta1().DataVolumes()
 				}),
-				nil, nil,
+				nil, nil, nil,
 			)
 
 			vmImage := image.DeepCopy()
@@ -505,7 +505,7 @@ func TestDeleteBackingImage(t *testing.T) {
 				fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims),
 				nil, nil,
 				fakeclients.VMBackupCache(clientset.HarvesterhciV1beta1().VirtualMachineBackups),
-				vmCache, nil, nil, nil,
+				vmCache, nil, nil, nil, nil,
 			)
 			image := &harvesterv1.VirtualMachineImage{
 				ObjectMeta: metav1.ObjectMeta{Name: "image", Namespace: "default"},

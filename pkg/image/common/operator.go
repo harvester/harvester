@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/rancher/norman/condition"
@@ -183,12 +184,17 @@ func (vmio *vmiOperator) GetBackend(vmi *harvesterv1.VirtualMachineImage) harves
 	return vmi.Spec.Backend
 }
 
-func (vmio *vmiOperator) getSCByNames(names ...string) string {
+// getSCByNames returns the first existing storage class that refers to a backing
+// image name of the VM image. Names like longhorn-$NAME are not unique, so the
+// storage class may belong to another VM image.
+func (vmio *vmiOperator) getSCByNames(vmi *harvesterv1.VirtualMachineImage, names ...string) string {
+	biNames := util.BackingImageNameCandidates(vmi)
 	for _, name := range names {
 		if name == "" {
 			continue
 		}
-		if _, err := vmio.scCache.Get(name); err == nil {
+		sc, err := vmio.scCache.Get(name)
+		if err == nil && slices.Contains(biNames, sc.Parameters[util.LonghornOptionBackingImageName]) {
 			return name
 		}
 	}
@@ -207,7 +213,7 @@ func (vmio *vmiOperator) GetStorageClassName(vmi *harvesterv1.VirtualMachineImag
 	)
 	legacySCName := fmt.Sprintf("longhorn-%s", vmi.Name)
 
-	if existingSCName := vmio.getSCByNames(restoreSCName, scName, legacySCName, vmi.Spec.BackingImageName); existingSCName != "" {
+	if existingSCName := vmio.getSCByNames(vmi, restoreSCName, scName, legacySCName, vmi.Spec.BackingImageName); existingSCName != "" {
 		return existingSCName
 	}
 

@@ -1,6 +1,7 @@
 package util
 
 import (
+	errs "errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -24,6 +25,15 @@ import (
 )
 
 const backingimagePrefix = "vmi"
+
+// ErrNotOwned means that the name of a backing image or storage class is used by
+// something else than the VM image.
+var ErrNotOwned = errs.New("not owned by the vm image")
+
+func IsBackingImageOwnedBy(bi *lhv1beta2.BackingImage, image *harvesterv1.VirtualMachineImage) bool {
+	return bi != nil && image != nil &&
+		bi.Annotations[AnnotationImageID] == NamespacedName(image.Namespace, image.Name)
+}
 
 func backingImageLegacyName(image *harvesterv1.VirtualMachineImage) string {
 	return fmt.Sprintf("%s-%s", image.Namespace, image.Name)
@@ -81,26 +91,6 @@ func GetRestoreSCName(image *harvesterv1.VirtualMachineImage) (string, bool) {
 	return lhutil.AutoCorrectName(biName, lhdatastore.NameMaximumLength), true
 }
 
-func getBackingImageByNames(
-	backingImageCache ctllhv1.BackingImageCache,
-	names ...string,
-) (*lhv1beta2.BackingImage, error) {
-	var lastErr error
-	for _, name := range names {
-		if name == "" {
-			continue
-		}
-
-		bi, err := backingImageCache.Get(LonghornSystemNamespaceName, name)
-		if err == nil || !errors.IsNotFound(err) {
-			return bi, err
-		}
-		lastErr = err
-	}
-
-	return nil, lastErr
-}
-
 func backingImageNameForCreate(image *harvesterv1.VirtualMachineImage) string {
 	if biName, ok := restoreBackingImageName(image); ok {
 		return biName
@@ -108,10 +98,7 @@ func backingImageNameForCreate(image *harvesterv1.VirtualMachineImage) string {
 	return defaultBackingImageName(image)
 }
 
-func GetBackingImage(
-	backingImageCache ctllhv1.BackingImageCache,
-	image *harvesterv1.VirtualMachineImage,
-) (*lhv1beta2.BackingImage, error) {
+func BackingImageNameCandidates(image *harvesterv1.VirtualMachineImage) []string {
 	names := []string{
 		backingImageLegacyName(image),
 		backingImageLegacyNameV2(image),
@@ -120,8 +107,39 @@ func GetBackingImage(
 	if biName, ok := restoreBackingImageName(image); ok {
 		names = append([]string{biName}, names...)
 	}
+	return names
+}
 
-	return getBackingImageByNames(backingImageCache, names...)
+// GetBackingImage returns the backing image owned by the VM image. Backing
+// images that match by name but belong to another VM image are never returned.
+// If such a backing image holds the name this VM image would create, the error
+// is ErrNotOwned.
+func GetBackingImage(
+	backingImageCache ctllhv1.BackingImageCache,
+	image *harvesterv1.VirtualMachineImage,
+) (*lhv1beta2.BackingImage, error) {
+	createName := backingImageNameForCreate(image)
+	createNameTaken := false
+	for _, name := range BackingImageNameCandidates(image) {
+		bi, err := backingImageCache.Get(LonghornSystemNamespaceName, name)
+		if errors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if IsBackingImageOwnedBy(bi, image) {
+			return bi, nil
+		}
+		if name == createName {
+			createNameTaken = true
+		}
+	}
+
+	if createNameTaken {
+		return nil, fmt.Errorf("backing image %s is %w", createName, ErrNotOwned)
+	}
+	return nil, errors.NewNotFound(lhv1beta2.Resource("backingimages"), createName)
 }
 
 func GetBackingImageName(

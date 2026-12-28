@@ -4,6 +4,7 @@ import (
 	"context"
 	errs "errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	lhv1beta2 "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
@@ -71,26 +72,79 @@ func GetBackend(ctx context.Context, scClient ctlstoragev1.StorageClassClient, s
 	}
 }
 
+// getOwnedBackingImage reads the named backing image from the API server and
+// returns util.ErrNotOwned if it does not belong to the VM image.
+func (bib *Backend) getOwnedBackingImage(vmi *harvesterv1.VirtualMachineImage, biName string) (*lhv1beta2.BackingImage, error) {
+	bi, err := bib.biClient.Get(util.LonghornSystemNamespaceName, biName, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if !util.IsBackingImageOwnedBy(bi, vmi) {
+		return nil, fmt.Errorf("backing image %s is %w", biName, util.ErrNotOwned)
+	}
+	return bi, nil
+}
+
+// getOwnedStorageClass reads the storage class of the VM image from the API
+// server and returns util.ErrNotOwned if it does not belong to the VM image.
+func (bib *Backend) getOwnedStorageClass(vmi *harvesterv1.VirtualMachineImage) (*storagev1.StorageClass, error) {
+	sc, err := bib.scClient.Get(bib.vmio.GetStorageClassName(vmi), metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+
+	// Storage classes don't record their VM image, so check the backing image they refer to.
+	biName := sc.Parameters[util.LonghornOptionBackingImageName]
+	if sc.Provisioner != longhorntypes.LonghornDriverName || !slices.Contains(util.BackingImageNameCandidates(vmi), biName) {
+		return nil, fmt.Errorf("storage class %s is %w", sc.Name, util.ErrNotOwned)
+	}
+	// The backing image may already be gone, then the storage class is a leftover.
+	if _, err := bib.getOwnedBackingImage(vmi, biName); err != nil && !errors.IsNotFound(err) {
+		return nil, fmt.Errorf("failed to check owner of storage class %s: %w", sc.Name, err)
+	}
+	return sc, nil
+}
+
+func isNotFoundOrNotOwned(err error) bool {
+	return errors.IsNotFound(err) || errs.Is(err, util.ErrNotOwned)
+}
+
 func (bib *Backend) deleteBackingImage(vmi *harvesterv1.VirtualMachineImage) error {
 	biName, err := util.GetBackingImageName(bib.biCache, vmi)
 	if err != nil {
 		return err
 	}
 
-	propagation := metav1.DeletePropagationForeground
-	return bib.biClient.Delete(util.LonghornSystemNamespaceName, biName, &metav1.DeleteOptions{PropagationPolicy: &propagation})
+	bi, err := bib.getOwnedBackingImage(vmi, biName)
+	if err != nil {
+		return err
+	}
+
+	// The precondition makes sure we delete the object whose owner was checked.
+	return bib.biClient.Delete(bi.Namespace, bi.Name, &metav1.DeleteOptions{
+		PropagationPolicy: ptr.To(metav1.DeletePropagationForeground),
+		Preconditions:     metav1.NewUIDPreconditions(string(bi.UID)),
+	})
 }
 
 func (bib *Backend) deleteStorageClass(vmi *harvesterv1.VirtualMachineImage) error {
-	storageClassName := bib.vmio.GetStorageClassName(vmi)
-	return bib.scClient.Delete(storageClassName, &metav1.DeleteOptions{})
-}
-
-func (bib *Backend) deleteBackingImageAndStorageClass(vmi *harvesterv1.VirtualMachineImage) error {
-	if err := bib.deleteBackingImage(vmi); err != nil && !errors.IsNotFound(err) {
+	sc, err := bib.getOwnedStorageClass(vmi)
+	if err != nil {
 		return err
 	}
-	if err := bib.deleteStorageClass(vmi); err != nil && !errors.IsNotFound(err) {
+
+	return bib.scClient.Delete(sc.Name, &metav1.DeleteOptions{
+		Preconditions: metav1.NewUIDPreconditions(string(sc.UID)),
+	})
+}
+
+// deleteBackingImageAndStorageClass leaves objects alone that don't belong to
+// the VM image. If they are in the way, creating our own reports the conflict.
+func (bib *Backend) deleteBackingImageAndStorageClass(vmi *harvesterv1.VirtualMachineImage) error {
+	if err := bib.deleteBackingImage(vmi); err != nil && !isNotFoundOrNotOwned(err) {
+		return err
+	}
+	if err := bib.deleteStorageClass(vmi); err != nil && !isNotFoundOrNotOwned(err) {
 		return err
 	}
 	return nil
@@ -170,6 +224,10 @@ func (bib *Backend) createBackingImage(vmi *harvesterv1.VirtualMachineImage) err
 	}
 
 	_, err = bib.biClient.Create(bi)
+	if errors.IsAlreadyExists(err) {
+		// Another VM image may have taken the name since we looked it up.
+		_, err = bib.getOwnedBackingImage(vmi, biName)
+	}
 	return err
 }
 
@@ -199,14 +257,17 @@ func (bib *Backend) createStorageClass(vmi *harvesterv1.VirtualMachineImage) err
 	}
 
 	_, err = bib.scClient.Create(sc)
+	if errors.IsAlreadyExists(err) {
+		_, err = bib.getOwnedStorageClass(vmi)
+	}
 	return err
 }
 
 func (bib *Backend) createBackingImageAndStorageClass(vmi *harvesterv1.VirtualMachineImage) (*harvesterv1.VirtualMachineImage, error) {
-	if err := bib.createBackingImage(vmi); err != nil && !errors.IsAlreadyExists(err) {
+	if err := bib.createBackingImage(vmi); err != nil {
 		return vmi, err
 	}
-	if err := bib.createStorageClass(vmi); err != nil && !errors.IsAlreadyExists(err) {
+	if err := bib.createStorageClass(vmi); err != nil {
 		return vmi, err
 	}
 	return vmi, nil
@@ -231,7 +292,9 @@ func (bib *Backend) Initialize(vmi *harvesterv1.VirtualMachineImage) (*harvester
 
 func (bib *Backend) Check(vmi *harvesterv1.VirtualMachineImage) error {
 	bi, err := util.GetBackingImage(bib.biCache, vmi)
-	if errors.IsNotFound(err) {
+	// If the name is taken by another VM image, let Initialize fail so that the
+	// reason is recorded in the status and the retry limit applies.
+	if isNotFoundOrNotOwned(err) {
 		return common.ErrRetryAble
 	}
 
@@ -261,6 +324,12 @@ func (bib *Backend) Check(vmi *harvesterv1.VirtualMachineImage) error {
 
 	if sc != nil && sc.DeletionTimestamp != nil {
 		return common.ErrRetryLater
+	}
+
+	// The storage class belongs to something else, let Initialize report it as well.
+	if sc != nil && (sc.Provisioner != longhorntypes.LonghornDriverName ||
+		sc.Parameters[util.LonghornOptionBackingImageName] != bi.Name) {
+		return common.ErrRetryAble
 	}
 
 	return nil
