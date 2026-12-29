@@ -303,7 +303,7 @@ jobs:
 
   build-iso:
     name: Build ISO
-    runs-on: ${{ vars.PRIME_RUNNER || format('runs-on,runner=4cpu-linux-{0},hdd=50,run-id={1}', matrix.arch, github.run_id) }}
+    runs-on: ${{ vars.PRIME_RUNNER || format('runs-on,runner=4cpu-linux-{0},ram=16,hdd=50,run-id={1}', matrix.arch, github.run_id) }}
     needs: [configure, manifest-images]
     strategy:
       matrix:
