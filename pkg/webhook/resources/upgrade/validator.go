@@ -18,6 +18,7 @@ import (
 	"github.com/sirupsen/logrus"
 	admissionregv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -55,6 +56,8 @@ const (
 	defaultNewImageSize                uint64 = 13 * 1024 * 1024 * 1024 // 13GB, this value aggregates all tarball image sizes. It may change in the future.
 	defaultImageGCHighThresholdPercent        = 85.0                    // default value in kubelet config
 	defaultMinCertsExpirationInDay            = 7
+	noProvisioner                             = "kubernetes.io/no-provisioner"
+	localPathProvisioner                      = "rancher.io/local-path"
 )
 
 func NewValidator(
@@ -331,17 +334,56 @@ func (v *upgradeValidator) checkStorageClass(upgrade *v1beta1.Upgrade) error {
 	if upgrade.Spec.Image != "" {
 		return nil
 	}
-	if sc := upgrade.Annotations[util.AnnotationUpgradeStorageClass]; sc != "" {
-		_, err := v.storageClassCache.Get(sc)
+
+	var targetSC *storagev1.StorageClass
+	if scName := upgrade.Annotations[util.AnnotationUpgradeStorageClass]; scName != "" {
+		sc, err := v.storageClassCache.Get(scName)
 		if err != nil {
-			return werror.NewBadRequest(fmt.Sprintf("annotation %s: StorageClass %q: %v", util.AnnotationUpgradeStorageClass, sc, err))
+			return werror.NewBadRequest(fmt.Sprintf("annotation %s: StorageClass %q: %v", util.AnnotationUpgradeStorageClass, scName, err))
 		}
+		targetSC = sc
+	} else {
+		targetSC = util.GetDefaultSC(v.storageClassCache)
+		if targetSC == nil {
+			return werror.NewBadRequest("no default StorageClass found; configure one before upgrading")
+		}
+	}
+
+	nodes, err := v.nodes.List(labels.Everything())
+	if err != nil {
+		return werror.NewInternalError(fmt.Sprintf("can't list nodes, err: %+v", err))
+	}
+	// Single-node upgrades do not need to reschedule the repository pod onto another node.
+	if len(nodes) <= 1 {
 		return nil
 	}
-	if util.GetDefaultSC(v.storageClassCache) == nil {
-		return werror.NewBadRequest("no default StorageClass found; configure one before upgrading")
+
+	if ok, reason := isNodeLocalStorageClass(targetSC); ok {
+		return werror.NewBadRequest(fmt.Sprintf(
+			"StorageClass %q cannot be used for the upgrade repository on a multi-node cluster (%s): the repository pod cannot be rescheduled when its node is drained; set annotation %s to a shared or replicated StorageClass or change the cluster default StorageClass",
+			targetSC.Name, reason, util.AnnotationUpgradeStorageClass,
+		))
 	}
 	return nil
+}
+
+func isNodeLocalStorageClass(sc *storagev1.StorageClass) (bool, string) {
+	switch sc.Provisioner {
+	case util.CSIProvisionerLVM, noProvisioner, localPathProvisioner:
+		return true, fmt.Sprintf("provisioner %q creates node-local volumes", sc.Provisioner)
+	case util.CSIProvisionerLonghorn:
+		if lhv1beta2.DataLocality(sc.Parameters[util.LonghornDataLocality]) == lhv1beta2.DataLocalityStrictLocal {
+			return true, fmt.Sprintf("Longhorn dataLocality %q binds volumes to a single node", lhv1beta2.DataLocalityStrictLocal)
+		}
+	}
+
+	for _, term := range sc.AllowedTopologies {
+		if len(term.MatchLabelExpressions) > 0 {
+			return true, "allowedTopologies restricts volume placement to specific nodes or disks"
+		}
+	}
+
+	return false, ""
 }
 
 func (v *upgradeValidator) hasDegradedVolume() (bool, error) {

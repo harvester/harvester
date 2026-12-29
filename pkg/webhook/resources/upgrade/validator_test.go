@@ -981,72 +981,261 @@ func TestUpgradeValidator_checkVersionFlavor(t *testing.T) {
 }
 
 func TestUpgradeValidator_checkStorageClass(t *testing.T) {
+	defaultAnnotations := map[string]string{
+		"storageclass.kubernetes.io/is-default-class": "true",
+	}
+	multiNodes := []*corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: node1}},
+		{ObjectMeta: metav1.ObjectMeta{Name: node2}},
+	}
+	singleNode := []*corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: node1}},
+	}
+
 	cases := []struct {
-		name          string
-		hasDefaultSC  bool
-		annotationSC  string
-		addExtraSC    bool
-		expectedError bool
+		name              string
+		nodes             []*corev1.Node
+		storageClasses    []*storagev1.StorageClass
+		annotationSC      string
+		upgradeImage      string
+		expectedError     bool
+		expectedErrSubstr []string
 	}{
 		{
 			name:          "no default StorageClass blocks upgrade",
-			hasDefaultSC:  false,
+			nodes:         multiNodes,
 			expectedError: true,
 		},
 		{
-			name:          "default StorageClass present allows upgrade",
-			hasDefaultSC:  true,
+			name:  "default StorageClass present allows upgrade",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "default-sc", Annotations: defaultAnnotations},
+				},
+			},
 			expectedError: false,
 		},
 		{
-			name:          "annotation SC set and exists allows upgrade without default",
-			hasDefaultSC:  false,
+			name:  "annotation SC set and exists allows upgrade without default",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{ObjectMeta: metav1.ObjectMeta{Name: "custom-sc"}},
+			},
 			annotationSC:  "custom-sc",
-			addExtraSC:    true,
 			expectedError: false,
 		},
 		{
 			name:          "annotation SC set but missing blocks upgrade",
-			hasDefaultSC:  false,
+			nodes:         multiNodes,
 			annotationSC:  "missing-sc",
-			addExtraSC:    false,
 			expectedError: true,
 		},
-	}
-
-	airgapCases := []struct {
-		name         string
-		hasDefaultSC bool
-	}{
-		{name: "airgap with no default SC allows upgrade", hasDefaultSC: false},
-		{name: "airgap with default SC allows upgrade", hasDefaultSC: true},
+		{
+			name:  "multi-node rejects default LVM StorageClass",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "lvm-default", Annotations: defaultAnnotations},
+					Provisioner: util.CSIProvisionerLVM,
+				},
+			},
+			expectedError: true,
+			expectedErrSubstr: []string{
+				"lvm-default",
+				util.CSIProvisionerLVM,
+				util.AnnotationUpgradeStorageClass,
+			},
+		},
+		{
+			name:  "multi-node rejects annotated LVM StorageClass",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "lvm-sc"},
+					Provisioner: util.CSIProvisionerLVM,
+				},
+			},
+			annotationSC:  "lvm-sc",
+			expectedError: true,
+			expectedErrSubstr: []string{
+				"lvm-sc",
+				util.CSIProvisionerLVM,
+				util.AnnotationUpgradeStorageClass,
+			},
+		},
+		{
+			name:  "multi-node rejects no-provisioner StorageClass",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "local-static", Annotations: defaultAnnotations},
+					Provisioner: "kubernetes.io/no-provisioner",
+				},
+			},
+			expectedError: true,
+			expectedErrSubstr: []string{
+				"local-static",
+				"kubernetes.io/no-provisioner",
+				util.AnnotationUpgradeStorageClass,
+			},
+		},
+		{
+			name:  "multi-node rejects local-path StorageClass",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "local-path", Annotations: defaultAnnotations},
+					Provisioner: "rancher.io/local-path",
+				},
+			},
+			expectedError: true,
+			expectedErrSubstr: []string{
+				"local-path",
+				"rancher.io/local-path",
+				util.AnnotationUpgradeStorageClass,
+			},
+		},
+		{
+			name:  "multi-node rejects Longhorn strict-local StorageClass",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "lh-strict-local", Annotations: defaultAnnotations},
+					Provisioner: util.CSIProvisionerLonghorn,
+					Parameters: map[string]string{
+						util.LonghornDataLocality: "strict-local",
+					},
+				},
+			},
+			expectedError: true,
+			expectedErrSubstr: []string{
+				"lh-strict-local",
+				"strict-local",
+				util.AnnotationUpgradeStorageClass,
+			},
+		},
+		{
+			name:  "multi-node rejects topology-constrained StorageClass",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "topo-sc", Annotations: defaultAnnotations},
+					Provisioner: "example.csi.driver",
+					AllowedTopologies: []corev1.TopologySelectorTerm{
+						{
+							MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
+								{
+									Key:    "kubernetes.io/hostname",
+									Values: []string{node1},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedError: true,
+			expectedErrSubstr: []string{
+				"topo-sc",
+				"allowedTopologies",
+				util.AnnotationUpgradeStorageClass,
+			},
+		},
+		{
+			name:  "multi-node allows standard Longhorn StorageClass",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "harvester-longhorn", Annotations: defaultAnnotations},
+					Provisioner: util.CSIProvisionerLonghorn,
+					Parameters: map[string]string{
+						util.LonghornDataLocality: "best-effort",
+					},
+				},
+			},
+			expectedError: false,
+		},
+		{
+			name:  "single-node allows default LVM StorageClass",
+			nodes: singleNode,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "lvm-default", Annotations: defaultAnnotations},
+					Provisioner: util.CSIProvisionerLVM,
+				},
+			},
+			expectedError: false,
+		},
+		{
+			name:  "single-node allows annotated LVM StorageClass",
+			nodes: singleNode,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "lvm-sc"},
+					Provisioner: util.CSIProvisionerLVM,
+				},
+			},
+			annotationSC:  "lvm-sc",
+			expectedError: false,
+		},
+		{
+			name:  "single-node allows topology-constrained StorageClass",
+			nodes: singleNode,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "topo-sc", Annotations: defaultAnnotations},
+					Provisioner: "example.csi.driver",
+					AllowedTopologies: []corev1.TopologySelectorTerm{
+						{
+							MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
+								{
+									Key:    "kubernetes.io/hostname",
+									Values: []string{node1},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedError: false,
+		},
+		{
+			name:          "airgap with no default SC allows upgrade",
+			nodes:         multiNodes,
+			upgradeImage:  "harvester-system/some-image",
+			expectedError: false,
+		},
+		{
+			name:  "airgap with default LVM SC allows upgrade on multi-node",
+			nodes: multiNodes,
+			storageClasses: []*storagev1.StorageClass{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "lvm-default", Annotations: defaultAnnotations},
+					Provisioner: util.CSIProvisionerLVM,
+				},
+			},
+			upgradeImage:  "harvester-system/some-image",
+			expectedError: false,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			clientset := fake.NewSimpleClientset()
-			if tc.hasDefaultSC {
-				sc := &storagev1.StorageClass{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "default-sc",
-						Annotations: map[string]string{
-							"storageclass.kubernetes.io/is-default-class": "true",
-						},
-					},
-				}
-				require.NoError(t, clientset.Tracker().Add(sc))
+			for _, node := range tc.nodes {
+				require.NoError(t, clientset.Tracker().Add(node))
 			}
-			if tc.addExtraSC {
-				sc := &storagev1.StorageClass{
-					ObjectMeta: metav1.ObjectMeta{Name: "custom-sc"},
-				}
+			for _, sc := range tc.storageClasses {
 				require.NoError(t, clientset.Tracker().Add(sc))
 			}
 
 			validator := &upgradeValidator{
+				nodes:             fakeclients.NodeCache(clientset.CoreV1().Nodes),
 				storageClassCache: fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
 			}
-			upgrade := &harvesterv1.Upgrade{}
+			upgrade := &harvesterv1.Upgrade{
+				Spec: harvesterv1.UpgradeSpec{Image: tc.upgradeImage},
+			}
 			if tc.annotationSC != "" {
 				upgrade.Annotations = map[string]string{
 					util.AnnotationUpgradeStorageClass: tc.annotationSC,
@@ -1055,34 +1244,13 @@ func TestUpgradeValidator_checkStorageClass(t *testing.T) {
 
 			err := validator.checkStorageClass(upgrade)
 			if tc.expectedError {
-				assert.NotNil(t, err)
+				require.Error(t, err)
+				for _, substr := range tc.expectedErrSubstr {
+					assert.Contains(t, err.Error(), substr)
+				}
 			} else {
 				assert.NoError(t, err)
 			}
-		})
-	}
-
-	for _, tc := range airgapCases {
-		t.Run(tc.name, func(t *testing.T) {
-			clientset := fake.NewSimpleClientset()
-			if tc.hasDefaultSC {
-				sc := &storagev1.StorageClass{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "default-sc",
-						Annotations: map[string]string{
-							"storageclass.kubernetes.io/is-default-class": "true",
-						},
-					},
-				}
-				require.NoError(t, clientset.Tracker().Add(sc))
-			}
-			validator := &upgradeValidator{
-				storageClassCache: fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses),
-			}
-			upgrade := &harvesterv1.Upgrade{
-				Spec: harvesterv1.UpgradeSpec{Image: "harvester-system/some-image"},
-			}
-			assert.NoError(t, validator.checkStorageClass(upgrade))
 		})
 	}
 }
