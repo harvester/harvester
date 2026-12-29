@@ -688,7 +688,7 @@ support-bundle-kit:
   image:
     imagePullPolicy: IfNotPresent
     repository: rancher/support-bundle-kit
-    tag: v1.1.5
+    tag: v1.2.0
 
 generalJob:
   image:
