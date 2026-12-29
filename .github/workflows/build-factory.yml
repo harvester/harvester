@@ -225,7 +225,7 @@ jobs:
 
   build-iso:
     name: Build ISO
-    runs-on: runs-on,runner=4cpu-linux-${{ matrix.arch }},hdd=50,run-id=${{ github.run_id }}
+    runs-on: runs-on,runner=4cpu-linux-${{ matrix.arch }},ram=16,hdd=50,run-id=${{ github.run_id }}
     needs: manifest-images
     if: ${{ startsWith(github.ref, 'refs/heads/') || startsWith(github.ref, 'refs/tags/') }}
     strategy:
