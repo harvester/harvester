@@ -184,10 +184,32 @@ func Test_validateRWXNetworkReservedRanges(t *testing.T) {
 			errContains: "allocatable IP address range",
 		},
 		{
-			name:        "untagged network is rejected",
-			value:       share("172.16.0.224/28", "172.16.0.192/27"),
-			objects:     []runtime.Object{storageNetworkSetting(`{"clusterNetwork":"cn1","range":"172.16.0.0/24"}`)},
-			errContains: "require a VLAN ID (1-4094)",
+			name:    "untagged network is allowed",
+			value:   share("172.16.0.224/28", "172.16.0.192/27"),
+			objects: []runtime.Object{storageNetworkSetting(`{"clusterNetwork":"cn1","range":"172.16.0.0/24"}`)},
+		},
+		{
+			name:  "untagged network conflicts with a VLAN 1 HostNetworkConfig",
+			value: share("172.16.0.224/28", "172.16.0.192/27"),
+			objects: []runtime.Object{
+				storageNetworkSetting(`{"clusterNetwork":"cn1","range":"172.16.0.0/24"}`),
+				hostNetworkConfig("user", "cn1", 1, false),
+			},
+			errContains: "HostNetworkConfig user already configures cluster network cn1",
+		},
+		{
+			name:  "VLAN 1 conflicts with an untagged HostNetworkConfig",
+			value: share("172.16.0.224/28", "172.16.0.192/27"),
+			objects: []runtime.Object{
+				storageNetworkSetting(`{"vlan":1,"clusterNetwork":"cn1","range":"172.16.0.0/24"}`),
+				hostNetworkConfig("user", "cn1", 0, false),
+			},
+			errContains: "HostNetworkConfig user already configures cluster network cn1",
+		},
+		{
+			name:    "untagged network skips the VLAN interface name check",
+			value:   share("172.16.0.224/28", "172.16.0.192/27"),
+			objects: []runtime.Object{storageNetworkSetting(`{"clusterNetwork":"averylongcn","range":"172.16.0.0/24"}`)},
 		},
 		{
 			name:    "VLAN 1 is allowed",

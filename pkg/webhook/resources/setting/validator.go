@@ -3083,13 +3083,13 @@ func parseRWXRange(name, value string, config *networkutil.Config, subnet netip.
 }
 
 func (v *settingValidator) checkRWXHosts(config *networkutil.Config, hostRange string, host netip.Prefix) error {
-	// The hosts join the network through a VLAN sub-interface, which HostNetworkConfig
-	// only creates for VLAN IDs from 1.
-	if config.Vlan == 0 {
-		return fmt.Errorf("hostIPRange and vipRange require a VLAN ID (1-4094), got %d", config.Vlan)
-	}
-	if err := utils.IsHostNetworkIntfNameValid(config.ClusterNetwork, config.Vlan); err != nil {
-		return err
+	// The hosts join the network through the HostNetworkConfig interface: the cluster
+	// network bridge for VLAN 0/1, otherwise a VLAN sub-interface whose name must fit
+	// the Linux limit.
+	if !rwxnetwork.IsNativeHostNetworkVlan(config.Vlan) {
+		if err := utils.IsHostNetworkIntfNameValid(config.ClusterNetwork, config.Vlan); err != nil {
+			return err
+		}
 	}
 	nonWitnessCount, err := v.countNonWitnessNodes()
 	if err != nil {
@@ -3113,7 +3113,7 @@ func (v *settingValidator) checkForeignHostNetworkConfig(clusterNetwork string, 
 		if hnc.Name == rwxnetwork.HostNetworkConfigName {
 			return fmt.Errorf("HostNetworkConfig %s is reserved for %s but is not managed by Harvester", hnc.Name, settings.RWXNetworkSettingName)
 		}
-		if hnc.Spec.ClusterNetwork == clusterNetwork && hnc.Spec.VlanID == vlan {
+		if hnc.Spec.ClusterNetwork == clusterNetwork && rwxnetwork.SameHostNetworkVlan(hnc.Spec.VlanID, vlan) {
 			return fmt.Errorf("HostNetworkConfig %s already configures cluster network %s with VLAN %d", hnc.Name, clusterNetwork, vlan)
 		}
 	}
