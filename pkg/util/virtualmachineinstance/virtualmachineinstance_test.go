@@ -24,6 +24,9 @@ func Test_GetNonLiveMigratableVMIs(t *testing.T) {
 		vmis   []*kubevirtv1.VirtualMachineInstance
 		output []string
 		err    error
+		// clusterEvictionStrategy is the KubeVirt CR default; nil in a case means LiveMigrateIfPossible
+		clusterEvictionStrategy *kubevirtv1.EvictionStrategy
+		noClusterDefault        bool
 	}{
 		{
 			name: "single-node cluster",
@@ -541,10 +544,53 @@ func Test_GetNonLiveMigratableVMIs(t *testing.T) {
 			output: []string{"default/vm1", "default/vm2", "default/vm3"},
 			err:    nil,
 		},
+		{
+			name:  "eviction strategy decides whether KubeVirt evacuates the VMI",
+			nodes: twoNodes(),
+			vmis: []*kubevirtv1.VirtualMachineInstance{
+				evictionTestVMI("live-migrate", evictionStrategyPtr(kubevirtv1.EvictionStrategyLiveMigrate), ""),
+				evictionTestVMI("if-possible", evictionStrategyPtr(kubevirtv1.EvictionStrategyLiveMigrateIfPossible), corev1.ConditionTrue),
+				evictionTestVMI("none", evictionStrategyPtr(kubevirtv1.EvictionStrategyNone), corev1.ConditionTrue),
+				evictionTestVMI("external", evictionStrategyPtr(kubevirtv1.EvictionStrategyExternal), corev1.ConditionTrue),
+			},
+			output: []string{"default/none", "default/external"},
+		},
+		{
+			name:  "unset eviction strategy and no cluster default resolves to None",
+			nodes: twoNodes(),
+			vmis: []*kubevirtv1.VirtualMachineInstance{
+				evictionTestVMI("unset", nil, corev1.ConditionTrue),
+			},
+			noClusterDefault: true,
+			output:           []string{"default/unset"},
+		},
+		{
+			name:  "unset eviction strategy uses the cluster default",
+			nodes: twoNodes(),
+			vmis: []*kubevirtv1.VirtualMachineInstance{
+				evictionTestVMI("unset", nil, corev1.ConditionTrue),
+				evictionTestVMI("own-none", evictionStrategyPtr(kubevirtv1.EvictionStrategyNone), corev1.ConditionTrue),
+			},
+			clusterEvictionStrategy: evictionStrategyPtr(kubevirtv1.EvictionStrategyLiveMigrate),
+			output:                  []string{"default/own-none"},
+		},
+		{
+			name:  "VMI reporting LiveMigratable=False is not evacuated",
+			nodes: twoNodes(),
+			vmis: []*kubevirtv1.VirtualMachineInstance{
+				evictionTestVMI("if-possible-rwo", evictionStrategyPtr(kubevirtv1.EvictionStrategyLiveMigrateIfPossible), corev1.ConditionFalse),
+				evictionTestVMI("live-migrate-rwo", evictionStrategyPtr(kubevirtv1.EvictionStrategyLiveMigrate), corev1.ConditionFalse),
+			},
+			output: []string{"default/if-possible-rwo", "default/live-migrate-rwo"},
+		},
 	}
 
 	for _, tc := range testCases {
-		vmis, err := GetAllNonLiveMigratableVMINames(tc.vmis, tc.nodes)
+		clusterEvictionStrategy := tc.clusterEvictionStrategy
+		if clusterEvictionStrategy == nil && !tc.noClusterDefault {
+			clusterEvictionStrategy = evictionStrategyPtr(kubevirtv1.EvictionStrategyLiveMigrateIfPossible)
+		}
+		vmis, err := GetAllNonLiveMigratableVMINames(tc.vmis, tc.nodes, clusterEvictionStrategy)
 		assert.Equal(t, tc.err, err, tc.name)
 		assert.Equal(t, tc.output, vmis, tc.name)
 	}
@@ -719,4 +765,31 @@ func Test_ValidateVMMigratable(t *testing.T) {
 		err := ValidateVMMigratable(tc.vmi)
 		assert.Equal(t, tc.err, err, tc.name)
 	}
+}
+
+func evictionStrategyPtr(strategy kubevirtv1.EvictionStrategy) *kubevirtv1.EvictionStrategy {
+	return &strategy
+}
+
+func twoNodes() []*corev1.Node {
+	return []*corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "node1"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "node2"}},
+	}
+}
+
+// evictionTestVMI returns a VMI on node1 with the given eviction strategy and, if liveMigratable is
+// not empty, a LiveMigratable condition with that status.
+func evictionTestVMI(name string, strategy *kubevirtv1.EvictionStrategy, liveMigratable corev1.ConditionStatus) *kubevirtv1.VirtualMachineInstance {
+	vmi := &kubevirtv1.VirtualMachineInstance{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+		Spec:       kubevirtv1.VirtualMachineInstanceSpec{EvictionStrategy: strategy},
+		Status:     kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node1"},
+	}
+	if liveMigratable != "" {
+		vmi.Status.Conditions = []kubevirtv1.VirtualMachineInstanceCondition{
+			{Type: kubevirtv1.VirtualMachineInstanceIsMigratable, Status: liveMigratable, Reason: "DisksNotLiveMigratable"},
+		}
+	}
+	return vmi
 }
