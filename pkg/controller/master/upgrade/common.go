@@ -1059,6 +1059,20 @@ func (p *upgradeBuilder) Build() *harvesterv1.Upgrade {
 	return p.upgrade
 }
 
+func (p *upgradeBuilder) WithInstructions(instructions harvesterv1.Instructions) *upgradeBuilder {
+	if p.upgrade.Annotations == nil {
+		p.upgrade.Annotations = make(map[string]string)
+	}
+	instructionsByte, _ := json.Marshal(instructions)
+	p.upgrade.Annotations[UpgradeInstructionsAnnotation] = string(instructionsByte)
+	return p
+}
+
+func (p *upgradeBuilder) WithNodeStatuses(nodeStatuses map[string]harvesterv1.NodeUpgradeStatus) *upgradeBuilder {
+	p.upgrade.Status.NodeStatuses = nodeStatuses
+	return p
+}
+
 type versionBuilder struct {
 	version *harvesterv1.Version
 }

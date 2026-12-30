@@ -17,7 +17,7 @@ import (
 )
 
 // newTestRepo builds a Repo backed by fake clients with the given objects.
-func newTestRepo(upgrade *harvesterv1.Upgrade, objs ...k8sruntime.Object) *Repo {
+func newTestRepo(upgrade *harvesterv1.Upgrade, objs ...k8sruntime.Object) RepoInterface {
 	clientset := fake.NewSimpleClientset(objs...)
 	h := &upgradeHandler{
 		namespace:        harvesterSystemNamespace,
@@ -25,7 +25,7 @@ func newTestRepo(upgrade *harvesterv1.Upgrade, objs ...k8sruntime.Object) *Repo 
 		vmImageClient:    fakeclients.VirtualMachineImageClient(clientset.HarvesterhciV1beta1().VirtualMachineImages),
 		deploymentClient: fakeclients.DeploymentClient(clientset.AppsV1().Deployments),
 	}
-	return NewUpgradeRepo(context.Background(), upgrade, h)
+	return NewUpgradeRepo(context.Background(), h)
 }
 
 func TestApplyISOMount(t *testing.T) {
@@ -72,7 +72,7 @@ func TestCreateDeployment(t *testing.T) {
 	}
 
 	repo := newTestRepo(upgrade, pvc)
-	deployment, err := repo.CreateDeployment(vmImage)
+	deployment, err := repo.CreateDeployment(vmImage, upgrade)
 
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), *deployment.Spec.Replicas, "must be single replica for RWO")
@@ -89,7 +89,7 @@ func TestCreateDeployment_PVCNotFound(t *testing.T) {
 	}
 
 	repo := newTestRepo(upgrade)
-	_, err := repo.CreateDeployment(vmImage)
+	_, err := repo.CreateDeployment(vmImage, upgrade)
 	assert.Error(t, err, "must fail when PVC does not exist")
 }
 
@@ -127,7 +127,7 @@ func TestCreateImageFromISO_StorageClassAnnotation(t *testing.T) {
 			}
 
 			repo := newTestRepo(upgrade)
-			image, err := repo.CreateImageFromISO("http://example.com/harvester.iso", "")
+			image, err := repo.CreateImageFromISO("http://example.com/harvester.iso", "", upgrade)
 
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantSCName, image.Spec.TargetStorageClassName)

@@ -214,6 +214,7 @@ func Register(ctx context.Context, management *config.Management, options config
 		jobClient:        jobs,
 		jobCache:         jobs.Cache(),
 		machineCache:     machines.Cache(),
+		secretClient:     secrets,
 		secretController: secrets,
 	}
 	secrets.OnChange(ctx, secretControllerName, secretHandler.OnChanged)
@@ -251,6 +252,8 @@ func Register(ctx context.Context, management *config.Management, options config
 		nodeCache: nodes.Cache(),
 	}
 	relatedresource.Watch(ctx, "watch-upgrade", h.NotifyUnpausedMachinePlanSecret, secrets, upgrades)
+
+	repoInterface = NewUpgradeRepo(ctx, controller)
 
 	go versionSyncer.start()
 
