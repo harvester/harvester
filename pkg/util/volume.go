@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	lh "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
 
@@ -265,4 +266,18 @@ func IndexVMIByBackingImageNameFunc(vmImage *v1beta1.VirtualMachineImage) ([]str
 		indexes = append(indexes, vmImage.Spec.BackingImageName)
 	}
 	return indexes, nil
+}
+
+// GetVolumeClaimName returns the name of the PVC that backs the volume, or an
+// empty string if the volume is not backed by a PVC.
+func GetVolumeClaimName(volume *kubevirtv1.Volume) string {
+	switch {
+	case volume.PersistentVolumeClaim != nil:
+		return volume.PersistentVolumeClaim.ClaimName
+	case volume.DataVolume != nil:
+		// CDI creates the PVC with the same name as the DataVolume.
+		return volume.DataVolume.Name
+	default:
+		return ""
+	}
 }

@@ -6,13 +6,18 @@ import (
 	"testing"
 
 	longhornv1beta2 "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
+	"github.com/rancher/wrangler/v3/pkg/generic"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	kubevirtv1 "kubevirt.io/api/core/v1"
+	cdiv1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+	cdicommon "kubevirt.io/containerized-data-importer/pkg/controller/common"
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/backup/common"
@@ -21,6 +26,7 @@ import (
 	"github.com/harvester/harvester/pkg/util"
 	backuputil "github.com/harvester/harvester/pkg/util/backup"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
+	werror "github.com/harvester/harvester/pkg/webhook/error"
 )
 
 func TestCreateRecoveredBackup(t *testing.T) {
@@ -59,6 +65,121 @@ func TestCreateRecoveredBackup(t *testing.T) {
 				require.NoError(t, err)
 			})
 		}
+	}
+}
+
+func TestCreateSourceVolumes(t *testing.T) {
+	for _, backupType := range []v1beta1.BackupType{
+		v1beta1.Backup, v1beta1.Snapshot, v1beta1.Restic, v1beta1.Kopia,
+	} {
+		for _, tt := range []struct {
+			name    string
+			volumes []kubevirtv1.Volume
+			dvPhase *cdiv1.DataVolumePhase
+			wantErr string
+		}{
+			{name: "PVC only", volumes: []kubevirtv1.Volume{pvcVolume("test-pvc")}},
+			{name: "populated dataVolume", volumes: []kubevirtv1.Volume{dataVolume("test-dv")}, dvPhase: ptr.To(cdiv1.Succeeded)},
+			{name: "removed DataVolume object", volumes: []kubevirtv1.Volume{dataVolume("test-dv")}},
+			{
+				name:    "mixed",
+				volumes: []kubevirtv1.Volume{pvcVolume("test-pvc"), dataVolume("test-dv")},
+				dvPhase: ptr.To(cdiv1.Succeeded),
+			},
+			{
+				name:    "import in progress",
+				volumes: []kubevirtv1.Volume{pvcVolume("test-pvc"), dataVolume("test-dv")},
+				dvPhase: ptr.To(cdiv1.ImportInProgress),
+				wantErr: `DataVolume default/test-dv of VM test-vm is not ready, current phase: "ImportInProgress"`,
+			},
+			{
+				name:    "import in progress, referenced as PVC",
+				volumes: []kubevirtv1.Volume{pvcVolume("test-dv")},
+				dvPhase: ptr.To(cdiv1.ImportInProgress),
+				wantErr: `DataVolume default/test-dv of VM test-vm is not ready, current phase: "ImportInProgress"`,
+			},
+			{
+				name:    "populated dataVolume, referenced as PVC",
+				volumes: []kubevirtv1.Volume{pvcVolume("test-dv")},
+				dvPhase: ptr.To(cdiv1.Succeeded),
+			},
+			{name: "removed DataVolume object, referenced as PVC", volumes: []kubevirtv1.Volume{pvcVolume("test-dv")}},
+			{
+				name:    "missing dataVolume PVC",
+				volumes: []kubevirtv1.Volume{dataVolume("missing-dv")},
+				wantErr: "failed to get PVC default/missing-dv",
+			},
+			{name: "no volumes", wantErr: "has no persistentVolumeClaim or dataVolume volumes"},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", backupType, tt.name), func(t *testing.T) {
+				validator := gateValidator(`{"type":"s3","bucketName":"backups","thirdPartyBackupEnabled":true}`)
+				vm := newVM("default", "test-vm")
+				vm.Spec.Template.Spec.Volumes = tt.volumes
+				dvPVC := newPVCWithMode("default", "test-dv", "dv-pv", "other", ptr.To(corev1.PersistentVolumeBlock))
+				dvPVC.Annotations = map[string]string{cdicommon.AnnCreatedForDataVolume: "dv-uid"}
+				objects := []runtime.Object{
+					vm,
+					newStorageClass("other", "example.com/csi"),
+					newPVCWithMode("default", "test-pvc", "test-pv", "other", ptr.To(corev1.PersistentVolumeBlock)),
+					dvPVC,
+				}
+				if tt.dvPhase != nil {
+					validator.dvCache = dataVolumeCache{"default/test-dv": *tt.dvPhase}
+				}
+				clientset := fake.NewSimpleClientset(objects...)
+				validator.vms = fakeclients.VirtualMachineCache(clientset.KubevirtV1().VirtualMachines)
+				validator.pvcCache = fakeclients.PersistentVolumeClaimCache(clientset.CoreV1().PersistentVolumeClaims)
+				validator.scCache = fakeclients.StorageClassCache(clientset.StorageV1().StorageClasses)
+
+				err := validator.Create(nil, newVMBackup("default", "test-vm", backupType))
+				if tt.wantErr == "" {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorContains(t, err, tt.wantErr)
+				var admitErr werror.AdmitError
+				require.ErrorAs(t, err, &admitErr)
+				require.Equal(t, fieldSourceName, admitErr.AsResult().Details.Causes[0].Field)
+			})
+		}
+	}
+}
+
+// dataVolumeCache maps the namespaced name of a DataVolume to its phase. The
+// generated fake client cannot be used because it ignores the namespace.
+type dataVolumeCache map[string]cdiv1.DataVolumePhase
+
+func (c dataVolumeCache) Get(namespace, name string) (*cdiv1.DataVolume, error) {
+	phase, ok := c[namespace+"/"+name]
+	if !ok {
+		return nil, apierrors.NewNotFound(cdiv1.Resource("datavolumes"), name)
+	}
+	return &cdiv1.DataVolume{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Status:     cdiv1.DataVolumeStatus{Phase: phase},
+	}, nil
+}
+
+func (dataVolumeCache) List(string, labels.Selector) ([]*cdiv1.DataVolume, error) {
+	panic("not implemented")
+}
+
+func (dataVolumeCache) AddIndexer(string, generic.Indexer[*cdiv1.DataVolume]) {
+	panic("not implemented")
+}
+
+func (dataVolumeCache) GetByIndex(string, string) ([]*cdiv1.DataVolume, error) {
+	panic("not implemented")
+}
+
+func pvcVolume(name string) kubevirtv1.Volume {
+	return newVM("default", "test-vm", name).Spec.Template.Spec.Volumes[0]
+}
+
+func dataVolume(name string) kubevirtv1.Volume {
+	return kubevirtv1.Volume{
+		Name:         "data",
+		VolumeSource: kubevirtv1.VolumeSource{DataVolume: &kubevirtv1.DataVolumeSource{Name: name}},
 	}
 }
 

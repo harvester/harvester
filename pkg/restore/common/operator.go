@@ -25,6 +25,7 @@ import (
 	backupcommon "github.com/harvester/harvester/pkg/backup/common"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
 	ctlkubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
+	"github.com/harvester/harvester/pkg/util"
 )
 
 const (
@@ -874,9 +875,10 @@ func (vmro *vmrestoreOperator) getDeletedVolumes(vmb *harvesterv1.VirtualMachine
 	}
 
 	var deletedVolumes []string
-	for _, volume := range currentVM.Spec.Template.Spec.Volumes {
-		if volume.PersistentVolumeClaim != nil {
-			deletedVolumes = append(deletedVolumes, volume.PersistentVolumeClaim.ClaimName)
+	volumes := currentVM.Spec.Template.Spec.Volumes
+	for i := range volumes {
+		if claimName := util.GetVolumeClaimName(&volumes[i]); claimName != "" {
+			deletedVolumes = append(deletedVolumes, claimName)
 		}
 	}
 
@@ -999,8 +1001,8 @@ func (vmro *vmrestoreOperator) MapVolumesToRestoredPVCs(
 	vrs := vmro.GetVolRestores(vmr)
 
 	for j, vol := range vmSpec.Template.Spec.Volumes {
-		// Skip non-PVC volumes
-		if vol.PersistentVolumeClaim == nil {
+		// Skip volumes that are not backed by a PVC
+		if vol.PersistentVolumeClaim == nil && vol.DataVolume == nil {
 			continue
 		}
 
@@ -1012,6 +1014,13 @@ func (vmro *vmrestoreOperator) MapVolumesToRestoredPVCs(
 
 		// Update volume with restored PVC name
 		nv := vol.DeepCopy()
+		if nv.DataVolume != nil {
+			// The restored disk is a plain PVC without a DataVolume.
+			nv.PersistentVolumeClaim = &kubevirtv1.PersistentVolumeClaimVolumeSource{
+				Hotpluggable: nv.DataVolume.Hotpluggable,
+			}
+			nv.DataVolume = nil
+		}
 		nv.PersistentVolumeClaim.ClaimName = restoredPVCName
 		newVolumes[j] = *nv
 	}
