@@ -11,37 +11,77 @@ env:
 jobs:
   link-backport-issue:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
-    permissions:
-      actions: read
-      pull-requests: write
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' }}
+    permissions: {}
     steps:
-    - name: Download PR data artifact
-      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-      with:
-        name: pr-data
-        run-id: ${{ github.event.workflow_run.id }}
-        github-token: ${{ secrets.CUSTOM_GITHUB_TOKEN }}
-
-    - name: Load PR data
-      run: |
-        cat pr-data.env >> $GITHUB_ENV
-
     - name: Link the PR with the backport issue
-      if: ${{ env.BACKPORT == 'true' && env.ORIGINAL_ISSUE_NUMBER != '' }}
       env:
-        GITHUB_TOKEN: ${{ secrets.CUSTOM_GITHUB_TOKEN }}
         GH_TOKEN: ${{ secrets.CUSTOM_GITHUB_TOKEN }}
+        HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+        HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
       run: |
-        for issue_number in ${{ env.ORIGINAL_ISSUE_NUMBER }}; do
+        set -euo pipefail
+
+        if [[ -z "$HEAD_REPOSITORY" || -z "$HEAD_BRANCH" ]]; then
+          echo "workflow_run is missing pull request lookup metadata; skipping backport linking"
+          exit 0
+        fi
+
+        head_owner="${HEAD_REPOSITORY%%/*}"
+        matches=$(gh api --paginate --slurp --method GET \
+          "repos/${GITHUB_REPOSITORY}/pulls" \
+          -f state=open -f per_page=100 -f "head=${head_owner}:${HEAD_BRANCH}" |
+          jq -r --arg repo "$HEAD_REPOSITORY" --arg branch "$HEAD_BRANCH" \
+            '.[][] | select(.head.repo.full_name == $repo and .head.ref == $branch) | .number')
+
+        if [[ -z "$matches" ]]; then
+          echo "No open pull request matches the completed workflow run; skipping backport linking"
+          exit 0
+        fi
+        if [[ "$matches" == *$'\n'* ]]; then
+          echo "Multiple open pull requests match the completed workflow run; cannot safely select one" >&2
+          exit 1
+        fi
+        PR_NUMBER="$matches"
+
+        if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+          echo "Could not determine a valid pull request number" >&2
+          exit 1
+        fi
+
+        pr_data=$(gh api "repos/${REPO_NAME}/pulls/${PR_NUMBER}")
+        pr_title=$(jq -r '.title // ""' <<< "$pr_data")
+        pr_body=$(jq -r '.body // ""' <<< "$pr_data")
+        branch=$(jq -r '.base.ref // ""' <<< "$pr_data")
+        html_url=$(jq -r '.html_url // ""' <<< "$pr_data")
+
+        if [[ "$branch" != "master" && "$branch" != v* ]]; then
+          echo "Pull request targets an unsupported branch; skipping"
+          exit 0
+        fi
+
+        pr_title_lower=$(printf '%s' "$pr_title" | tr '[:upper:]' '[:lower:]')
+        if [[ "$pr_title_lower" != *"backport #"* ]]; then
+          echo "PR title does not identify a backport"
+          exit 0
+        fi
+
+        mapfile -t issue_numbers < <(
+          printf '%s\n' "$pr_body" |
+            grep -oE 'harvester/harvester#[0-9]+|https://github\.com/harvester/harvester/issues/[0-9]+|#[0-9]+' |
+            grep -oE '[0-9]+' |
+            sort -u
+        )
+
+        for issue_number in "${issue_numbers[@]}"; do
           echo "Found source issue ${REPO_NAME}#${issue_number}"
           issue_title=$(gh issue view "$issue_number" --repo "${REPO_NAME}" --json title --jq ".title")
           
           # Reset backport_issue_number for each iteration
           backport_issue_number=""
 
-          if [[ -n "$issue_number" && -n "$issue_title" ]]; then
-            search_title="[backport ${BRANCH}] ${issue_title}"
+          if [[ -n "$issue_title" ]]; then
+            search_title="[backport ${branch}] ${issue_title}"
 
             echo "Searching for backport issue with title: '${search_title}'"
 
@@ -72,11 +112,11 @@ jobs:
             if [[ -n "$backport_issue_number" ]]; then
 
               # comment on the backport issue
-              gh issue comment "${backport_issue_number}" --repo "${REPO_NAME}" --body "Backport PR (${BRANCH}): $HTML_URL"
+              gh issue comment "${backport_issue_number}" --repo "${REPO_NAME}" --body "Backport PR (${branch}): ${html_url}"
 
               # comment on the PR
               backport_issue_url=$(gh issue view "${backport_issue_number}" --repo "${REPO_NAME}" --json url --jq ".url")
-              gh pr comment "$PR_NUMBER" --repo "${REPO_NAME}" --body "Backport issue (${BRANCH}): ${backport_issue_url}"
+              gh pr comment "$PR_NUMBER" --repo "${REPO_NAME}" --body "Backport issue (${branch}): ${backport_issue_url}"
               continue
             fi
           fi

@@ -9,25 +9,53 @@ on:
 jobs:
   auto-assign:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' }}
     permissions:
-      actions: read
       pull-requests: write
     steps:
-      - name: Download PR data artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: pr-auto-assign-data
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
-
-      - name: Load PR data
-        run: |
-          cat pr-auto-assign-data.env >> $GITHUB_ENV
-
       - name: Auto assign PR author
         env:
           GH_TOKEN: ${{ github.token }}
+          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
-          echo "Assigning PR author: $PR_AUTHOR"
-          gh pr edit "$PR_NUMBER" --repo "${{ github.repository }}" --add-assignee "$PR_AUTHOR"
+          set -euo pipefail
+
+          if [[ -z "$HEAD_REPOSITORY" || -z "$HEAD_BRANCH" ]]; then
+            echo "workflow_run is missing pull request lookup metadata; skipping assignment"
+            exit 0
+          fi
+
+          head_owner="${HEAD_REPOSITORY%%/*}"
+          matches=$(gh api --paginate --slurp --method GET \
+            "repos/${GITHUB_REPOSITORY}/pulls" \
+            -f state=open -f per_page=100 -f "head=${head_owner}:${HEAD_BRANCH}" |
+            jq -r --arg repo "$HEAD_REPOSITORY" --arg branch "$HEAD_BRANCH" \
+              '.[][] | select(.head.repo.full_name == $repo and .head.ref == $branch) | .number')
+
+          if [[ -z "$matches" ]]; then
+            echo "No open pull request matches the completed workflow run; skipping assignment"
+            exit 0
+          fi
+          if [[ "$matches" == *$'\n'* ]]; then
+            echo "Multiple open pull requests match the completed workflow run; cannot safely select one" >&2
+            exit 1
+          fi
+          PR_NUMBER="$matches"
+
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "Could not determine a valid pull request number" >&2
+            exit 1
+          fi
+
+          pr_data=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+          pr_state=$(jq -r '.state // ""' <<< "$pr_data")
+          pr_author=$(jq -r '.user.login // ""' <<< "$pr_data")
+
+          if [[ "$pr_state" != "open" || -z "$pr_author" ]]; then
+            echo "Pull request is not open or has no author; skipping assignment"
+            exit 0
+          fi
+
+          echo "Assigning PR author: $pr_author"
+          gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-assignee "$pr_author"
