@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/settings"
@@ -76,4 +77,12 @@ func TestValidateProvisionerAndConfigSnapshotClass(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestValidateBackupSourceVolumesWithoutTemplate(t *testing.T) {
+	vm := &kubevirtv1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-vm"},
+	}
+	err := ValidateBackupSourceVolumes(vm)
+	require.EqualError(t, err, "cannot back up VM default/test-vm: it has no template")
 }

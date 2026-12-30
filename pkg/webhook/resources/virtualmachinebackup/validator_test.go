@@ -17,10 +17,12 @@ import (
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/backup/common"
 	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
+	ctlkubevirtv1 "github.com/harvester/harvester/pkg/generated/controllers/kubevirt.io/v1"
 	"github.com/harvester/harvester/pkg/settings"
 	"github.com/harvester/harvester/pkg/util"
 	backuputil "github.com/harvester/harvester/pkg/util/backup"
 	"github.com/harvester/harvester/pkg/util/fakeclients"
+	werror "github.com/harvester/harvester/pkg/webhook/error"
 )
 
 func TestCreateRecoveredBackup(t *testing.T) {
@@ -60,6 +62,60 @@ func TestCreateRecoveredBackup(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestCreateRejectsUnsupportedSourceVolumes(t *testing.T) {
+	dataVolume := kubevirtv1.Volume{
+		Name: "data",
+		VolumeSource: kubevirtv1.VolumeSource{
+			DataVolume: &kubevirtv1.DataVolumeSource{Name: "test-dv"},
+		},
+	}
+	for _, backupType := range []v1beta1.BackupType{
+		v1beta1.Backup, v1beta1.Snapshot, v1beta1.Restic, v1beta1.Kopia,
+	} {
+		for _, tt := range []struct {
+			name    string
+			keepPVC bool
+			extra   []kubevirtv1.Volume
+			wantErr string
+		}{
+			{name: "dataVolume only", extra: []kubevirtv1.Volume{dataVolume}, wantErr: "volume data references DataVolume test-dv"},
+			{name: "mixed", keepPVC: true, extra: []kubevirtv1.Volume{dataVolume}, wantErr: "volume data references DataVolume test-dv"},
+			{name: "no volumes", wantErr: "has no persistentVolumeClaim volumes"},
+			{name: "PVC only", keepPVC: true},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", backupType, tt.name), func(t *testing.T) {
+				validator := gateValidator(`{"type":"s3","bucketName":"backups","thirdPartyBackupEnabled":true}`)
+				vm, err := validator.vms.Get("default", "test-vm")
+				require.NoError(t, err)
+				if !tt.keepPVC {
+					vm.Spec.Template.Spec.Volumes = nil
+				}
+				vm.Spec.Template.Spec.Volumes = append(vm.Spec.Template.Spec.Volumes, tt.extra...)
+				validator.vms = staticVMCache{vm: vm}
+
+				err = validator.Create(nil, newVMBackup("default", "test-vm", backupType))
+				if tt.wantErr == "" {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorContains(t, err, tt.wantErr)
+				var admitErr werror.AdmitError
+				require.ErrorAs(t, err, &admitErr)
+				require.Equal(t, fieldSourceName, admitErr.AsResult().Details.Causes[0].Field)
+			})
+		}
+	}
+}
+
+type staticVMCache struct {
+	ctlkubevirtv1.VirtualMachineCache
+	vm *kubevirtv1.VirtualMachine
+}
+
+func (c staticVMCache) Get(_, _ string) (*kubevirtv1.VirtualMachine, error) {
+	return c.vm, nil
 }
 
 func TestCreateWithLonghornV2Volumes(t *testing.T) {
