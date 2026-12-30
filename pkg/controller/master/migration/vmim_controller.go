@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
+	"github.com/harvester/harvester/pkg/indexeres"
 	"github.com/harvester/harvester/pkg/util"
 	rqutils "github.com/harvester/harvester/pkg/util/resourcequota"
 )
@@ -97,6 +98,11 @@ func (h *Handler) handlePendingMigration(vmi *kubevirtv1.VirtualMachineInstance,
 
 // when vmim is finished
 func (h *Handler) handleFinishedMigration(vmi *kubevirtv1.VirtualMachineInstance, vmim *kubevirtv1.VirtualMachineInstanceMigration) (*kubevirtv1.VirtualMachineInstanceMigration, error) {
+	// Wake up the pod controller for succeeded storage migrations before quota/VMI cleanup
+	// so pod deletion and any retry stay isolated on the pod key and cannot replay this VMIM.
+	if sourcePod, ok := indexeres.EligibleStorageMigrationSourcePod(vmim); ok {
+		h.podController.Enqueue(vmim.Namespace, sourcePod)
+	}
 	// restore the resource quota when the migration is completed
 	if err := h.restoreResourceQuota(vmim, vmi); err != nil {
 		logrus.Infof("vmim %s/%s is on phase %s but fail to restore vmi %s on resource quota %s", vmim.Namespace, vmim.Name, vmim.Status.Phase, vmi.Name, err.Error())

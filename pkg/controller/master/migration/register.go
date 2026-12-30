@@ -12,6 +12,7 @@ import (
 const (
 	vmiControllerName  = "migrationTargetController"
 	vmimControllerName = "migrationAnnotationController"
+	podControllerName  = "migrationSourcePodCleanupController"
 )
 
 func Register(ctx context.Context, management *config.Management, options config.Options) error {
@@ -37,7 +38,9 @@ func Register(ctx context.Context, management *config.Management, options config
 		vms:            vms,
 		vmCache:        vms.Cache(),
 		vmimController: vmims,
+		vmimCache:      vmims.Cache(),
 		pods:           pods,
+		podController:  pods,
 		podCache:       pods.Cache(),
 		settingCache:   settingCache,
 		restClient:     virtv1Client.RESTClient(),
@@ -45,5 +48,6 @@ func Register(ctx context.Context, management *config.Management, options config
 
 	vmis.OnChange(ctx, vmiControllerName, handler.OnVmiChanged)
 	vmims.OnChange(ctx, vmimControllerName, handler.OnVmimChanged)
+	pods.OnChange(ctx, podControllerName, handler.OnPodChanged)
 	return nil
 }
