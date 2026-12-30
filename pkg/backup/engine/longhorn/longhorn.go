@@ -544,7 +544,7 @@ func (le *LonghornEngine) onLHBackupChanged(
 	}
 
 	vs, err := le.vsHelper.GetVolumeSnapshot(vsc.Spec.VolumeSnapshotRef.Namespace, vsc.Spec.VolumeSnapshotRef.Name)
-	if err != nil {
+	if err != nil || vs == nil {
 		return nil, err
 	}
 
@@ -570,7 +570,7 @@ func (le *LonghornEngine) getVMBackupFromLHBackup(lhBackup *lhv1beta2.Backup) (*
 	}
 
 	vs, err := le.vsHelper.GetVolumeSnapshot(vsc.Spec.VolumeSnapshotRef.Namespace, vsc.Spec.VolumeSnapshotRef.Name)
-	if err != nil {
+	if err != nil || vs == nil {
 		return nil, err
 	}
 
