@@ -267,10 +267,9 @@ var _ = Describe("verify vm APIs", func() {
 			By("when deleting the virtual machine with removeDisks query parameter", func() {
 				vmURL := helper.BuildResourceURL(vmsAPI, vmNamespace, vmName)
 				queryParams := fmt.Sprintf("?removedDisks=%s", testVMRemoveDiskName)
-				MustFinallyBeTrue(func() bool {
-					respCode, respBody, err = helper.DeleteObject(vmURL + queryParams)
-					return CheckRespCodeIs(http.StatusOK, "delete action", err, respCode, respBody)
-				}, 10*time.Second, 3*time.Second)
+				respCode, respBody, err = helper.DeleteObject(vmURL + queryParams)
+				// 204: the cleanup finished before Steve looked the VM up again
+				MustRespCodeIn("delete action", err, respCode, respBody, http.StatusOK, http.StatusNoContent)
 			})
 
 			By("then the virtual machine is deleted")
@@ -278,6 +277,35 @@ var _ = Describe("verify vm APIs", func() {
 
 			By("and the spare disk is also deleted")
 			MustPVCDeleted(pvcController, vmNamespace, testVMRemoveDiskName)
+		})
+
+		Specify("deleting a stopped vm and its volume right after creation", func() {
+			By("create a stopped virtual machine with one spare disk")
+			vmName := testVMGenerateName + fuzz.String(5)
+			// own PVC name, so that a PVC left over by another test cannot make the checks pass
+			pvcName := vmName + "-" + testVMRemoveDiskName
+			vm, err := NewDefaultTestVMBuilder(testResourceLabels).Name(vmName).
+				NetworkInterface(testVMInterfaceName, testVMInterfaceModel, "", builder.NetworkInterfaceTypeMasquerade, "").
+				PVCDisk(testVMRemoveDiskName, testVMDefaultDiskBus, false, false, 1, testVMDiskSize, pvcName, &builder.PersistentVolumeClaimOption{
+					VolumeMode: builder.PersistentVolumeModeFilesystem,
+					AccessMode: builder.PersistentVolumeAccessModeReadWriteOnce,
+				}).
+				Run(false).VM()
+			MustNotError(err)
+			respCode, respBody, err := helper.PostObject(vmsAPI, vm)
+			MustRespCodeIs(http.StatusCreated, "create vm", err, respCode, respBody)
+
+			By("when deleting the virtual machine with removedDisks query parameter right away")
+			vmURL := helper.BuildResourceURL(vmsAPI, vmNamespace, vmName)
+			respCode, respBody, err = helper.DeleteObject(fmt.Sprintf("%s?removedDisks=%s", vmURL, testVMRemoveDiskName))
+			// 204: the cleanup finished before Steve looked the VM up again
+			MustRespCodeIn("delete action", err, respCode, respBody, http.StatusOK, http.StatusNoContent)
+
+			By("then the virtual machine is deleted")
+			MustVMDeleted(vmController, vmNamespace, vmName)
+
+			By("and the spare disk is also deleted")
+			MustPVCDeleted(pvcController, vmNamespace, pvcName)
 		})
 
 		Specify("listing vms filtered by projectsornamespaces", func() {
