@@ -4,6 +4,7 @@ import (
 	"context"
 	errs "errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	lhv1beta2 "github.com/longhorn/longhorn-manager/k8s/pkg/apis/longhorn/v1beta2"
@@ -229,10 +230,36 @@ func (bib *Backend) Initialize(vmi *harvesterv1.VirtualMachineImage) (*harvester
 	return bib.vmio.UpdateVMI(checkedImg, toUpdate)
 }
 
+// A cache miss can race with creation. Confirm absence with the API server
+// before letting Initialize delete the BackingImage and StorageClass.
+func confirmMissing(names []string, get func(string) error) error {
+	for i, name := range names {
+		if name == "" || slices.Contains(names[:i], name) {
+			continue
+		}
+		err := get(name)
+		if err == nil {
+			return common.ErrRetryLater
+		}
+		if !errors.IsNotFound(err) {
+			return err
+		}
+	}
+	return common.ErrRetryAble
+}
+
 func (bib *Backend) Check(vmi *harvesterv1.VirtualMachineImage) error {
+	if err := bib.checkBackingImage(vmi); err != nil {
+		return err
+	}
+	return bib.checkStorageClass(vmi)
+}
+
+func (bib *Backend) checkBackingImage(vmi *harvesterv1.VirtualMachineImage) error {
 	bi, err := util.GetBackingImage(bib.biCache, vmi)
 	if errors.IsNotFound(err) {
-		return common.ErrRetryAble
+		names := util.BackingImageNames(vmi)
+		return confirmMissing(names, bib.lookupBackingImage)
 	}
 
 	if err != nil {
@@ -249,10 +276,15 @@ func (bib *Backend) Check(vmi *harvesterv1.VirtualMachineImage) error {
 		}
 	}
 
+	return nil
+}
+
+func (bib *Backend) checkStorageClass(vmi *harvesterv1.VirtualMachineImage) error {
 	storageClassName := bib.vmio.GetStorageClassName(vmi)
 	sc, err := bib.scCache.Get(storageClassName)
 	if errors.IsNotFound(err) {
-		return err
+		names, _ := common.StorageClassNames(vmi)
+		return confirmMissing(names, bib.lookupStorageClass)
 	}
 
 	if err != nil {
@@ -264,6 +296,16 @@ func (bib *Backend) Check(vmi *harvesterv1.VirtualMachineImage) error {
 	}
 
 	return nil
+}
+
+func (bib *Backend) lookupBackingImage(name string) error {
+	_, err := bib.biClient.Get(util.LonghornSystemNamespaceName, name, metav1.GetOptions{})
+	return err
+}
+
+func (bib *Backend) lookupStorageClass(name string) error {
+	_, err := bib.scClient.Get(name, metav1.GetOptions{})
+	return err
 }
 
 func (bib *Backend) UpdateVirtualSize(vmi *harvesterv1.VirtualMachineImage) (*harvesterv1.VirtualMachineImage, error) {

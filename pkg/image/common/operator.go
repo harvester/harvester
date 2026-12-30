@@ -1,6 +1,7 @@
 package common
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
@@ -195,36 +196,28 @@ func (vmio *vmiOperator) getSCByNames(names ...string) string {
 	return ""
 }
 
+// StorageClassNames returns the lookup order and the name to use for a new image StorageClass.
+func StorageClassNames(vmi *harvesterv1.VirtualMachineImage) ([]string, string) {
+	restoreSCName, _ := util.GetRestoreSCName(vmi)
+	scName := lhutil.AutoCorrectName(
+		fmt.Sprintf("lh-%s", vmi.UID),
+		lhdatastore.NameMaximumLength,
+	)
+	legacySCName := fmt.Sprintf("longhorn-%s", vmi.Name)
+	names := []string{restoreSCName, scName, legacySCName, vmi.Spec.BackingImageName}
+	return names, cmp.Or(restoreSCName, vmi.Spec.BackingImageName, scName)
+}
+
 func (vmio *vmiOperator) GetStorageClassName(vmi *harvesterv1.VirtualMachineImage) string {
 	if vmi.Spec.Backend == harvesterv1.VMIBackendCDI {
 		return vmi.Spec.TargetStorageClassName
 	}
 
-	restoreSCName, hasRestoreSCName := util.GetRestoreSCName(vmi)
-	scName := lhutil.AutoCorrectName(
-		fmt.Sprintf("lh-%s", vmio.GetUID(vmi)),
-		lhdatastore.NameMaximumLength,
-	)
-	legacySCName := fmt.Sprintf("longhorn-%s", vmi.Name)
-
-	if existingSCName := vmio.getSCByNames(restoreSCName, scName, legacySCName, vmi.Spec.BackingImageName); existingSCName != "" {
+	names, createName := StorageClassNames(vmi)
+	if existingSCName := vmio.getSCByNames(names...); existingSCName != "" {
 		return existingSCName
 	}
-
-	if hasRestoreSCName {
-		// Fresh restores should keep the BI/SC names derived from spec.url.
-		return restoreSCName
-	}
-
-	// if backingImageName is provided, then we return backingImageName
-	if vmi.Spec.BackingImageName != "" {
-		return vmi.Spec.BackingImageName
-	}
-	// If neither a storage class with the new naming nor with the old naming
-	// exists, then return the new name. This allows the GetStorageClassName
-	// method to be used to generate the name of the storage class to be used
-	// during creation.
-	return scName
+	return createName
 }
 
 func (vmio *vmiOperator) GetBackupTarget(vmi *harvesterv1.VirtualMachineImage) *harvesterv1.BackupTarget {
