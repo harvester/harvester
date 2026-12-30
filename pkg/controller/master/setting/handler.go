@@ -45,6 +45,7 @@ var (
 		// always run this when Harvester POD starts
 		settings.AdditionalGuestMemoryOverheadRatioName,
 		settings.TraefikDefaultTLSOptionsSettingName,
+		settings.LonghornV2DataEngineInterruptModeSettingName,
 	}
 	skipHashCheckSettings = []string{
 		settings.AutoRotateRKE2CertsSettingName,

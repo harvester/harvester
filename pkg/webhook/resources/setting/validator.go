@@ -119,6 +119,7 @@ var validateSettingFuncs = map[string]validateSettingFunc{
 	settings.MaxHotplugRatioSettingName:                        validateMaxHotplugRatio,
 	settings.LHIMResourcesSettingName:                          validateLHIMResources,
 	settings.LonghornV2DataEngineMemorySizeSettingName:         validateLonghornV2DataEngineMemorySize,
+	settings.LonghornV2DataEngineInterruptModeSettingName:      validateLonghornV2DataEngineInterruptMode,
 	settings.MaintenanceModeDrainTimeoutSettingName:            validateMaintenanceModeDrainTimeout,
 }
 
@@ -143,6 +144,7 @@ var validateSettingUpdateFuncs = map[string]validateSettingUpdateFunc{
 	settings.AdditionalGuestMemoryOverheadRatioName:            validateUpdateAdditionalGuestMemoryOverheadRatio,
 	settings.MaxHotplugRatioSettingName:                        validateUpdateMaxHotplugRatio,
 	settings.LonghornV2DataEngineMemorySizeSettingName:         validateUpdateLonghornV2DataEngineMemorySize,
+	settings.LonghornV2DataEngineInterruptModeSettingName:      validateUpdateLonghornV2DataEngineInterruptMode,
 	settings.MaintenanceModeDrainTimeoutSettingName:            validateUpdateMaintenanceModeDrainTimeout,
 }
 
@@ -2916,6 +2918,19 @@ func validateLonghornV2DataEngineMemorySize(newSetting *v1beta1.Setting) error {
 
 func validateUpdateLonghornV2DataEngineMemorySize(_ *types.Request, _ *v1beta1.Setting, newSetting *v1beta1.Setting) error {
 	return validateLonghornV2DataEngineMemorySize(newSetting)
+}
+
+func validateLonghornV2DataEngineInterruptMode(newSetting *v1beta1.Setting) error {
+	switch newSetting.Value {
+	case "", "true", "false":
+		return nil
+	default:
+		return werror.NewInvalidError(fmt.Sprintf("%s must be true or false", newSetting.Name), settings.KeywordValue)
+	}
+}
+
+func validateUpdateLonghornV2DataEngineInterruptMode(_ *types.Request, _ *v1beta1.Setting, newSetting *v1beta1.Setting) error {
+	return validateLonghornV2DataEngineInterruptMode(newSetting)
 }
 
 // verify if the default TLS options for Traefik are valid.
