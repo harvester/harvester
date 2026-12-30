@@ -2,21 +2,28 @@ package backup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	backupcommon "github.com/harvester/harvester/pkg/backup/common"
+	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
+	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
 	restorecommon "github.com/harvester/harvester/pkg/restore/common"
 	"github.com/harvester/harvester/pkg/restore/engine"
+	"github.com/harvester/harvester/pkg/util/fakeclients"
 )
 
 func TestReconcileVolumeRestores(t *testing.T) {
@@ -472,4 +479,125 @@ func TestRestoreWaitsForFinalizer(t *testing.T) {
 	}
 	_, err := h.RestoreOnChanged("", vmr)
 	require.NoError(t, err)
+}
+
+type recordingVMRController struct {
+	ctlharvesterv1.VirtualMachineRestoreController
+	enqueued int
+}
+
+func (c *recordingVMRController) EnqueueAfter(string, string, time.Duration) {
+	c.enqueued++
+}
+
+func TestRestoreAdvancesAfterDetachingAllDisks(t *testing.T) {
+	vm := &kubevirtv1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{Name: "source-vm", Namespace: "default"},
+		Spec: kubevirtv1.VirtualMachineSpec{
+			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{},
+		},
+	}
+	vmb := &harvesterv1.VirtualMachineBackup{
+		ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "default"},
+		Spec: harvesterv1.VirtualMachineBackupSpec{
+			Type:   harvesterv1.Backup,
+			Source: corev1.TypedLocalObjectReference{Kind: "VirtualMachine", Name: vm.Name},
+		},
+		Status: harvesterv1.VirtualMachineBackupStatus{
+			ReadyToUse: ptr.To(true),
+			VolumeBackups: []harvesterv1.VolumeBackup{{
+				Name:       ptr.To("snapshot"),
+				VolumeName: "disk-0",
+				PersistentVolumeClaim: harvesterv1.PersistentVolumeClaimSourceSpec{
+					ObjectMeta: metav1.ObjectMeta{Name: "backup-pvc"},
+				},
+			}},
+		},
+	}
+	vmr := &harvesterv1.VirtualMachineRestore{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "restore",
+			Namespace:  "default",
+			UID:        "restore-uid",
+			Finalizers: []string{"wrangler.cattle.io/" + restoreControllerName},
+			Annotations: map[string]string{
+				restorecommon.BackupTypeAnnotation: string(harvesterv1.Backup),
+			},
+		},
+		Spec: harvesterv1.VirtualMachineRestoreSpec{
+			Target: corev1.TypedLocalObjectReference{
+				APIGroup: ptr.To("kubevirt.io"),
+				Kind:     "VirtualMachine",
+				Name:     vm.Name,
+			},
+			VirtualMachineBackupName:      vmb.Name,
+			VirtualMachineBackupNamespace: vmb.Namespace,
+			DeletionPolicy:                harvesterv1.VirtualMachineRestoreDelete,
+		},
+		Status: harvesterv1.VirtualMachineRestoreStatus{
+			Complete: ptr.To(false),
+			Conditions: []harvesterv1.Condition{
+				{Type: harvesterv1.RestoreConditionProgressing, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	client := fake.NewSimpleClientset(vm, vmb, vmr)
+	vmLookups := 0
+	client.PrependReactor("get", "virtualmachines", func(clienttesting.Action) (bool, runtime.Object, error) {
+		vmLookups++
+		return false, nil, nil
+	})
+
+	var persisted *harvesterv1.VirtualMachineRestore
+	updates := 0
+	client.PrependReactor("update", "virtualmachinerestores", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		updates++
+		obj := action.(clienttesting.UpdateAction).GetObject().(*harvesterv1.VirtualMachineRestore)
+		// Model API serialization, which omits empty DeletedVolumes.
+		data, err := json.Marshal(obj)
+		require.NoError(t, err)
+		persisted = &harvesterv1.VirtualMachineRestore{}
+		require.NoError(t, json.Unmarshal(data, persisted))
+		return true, persisted, nil
+	})
+
+	vmbo := backupcommon.NewVMBackupOperatorBuilder().Build()
+	vmro := restorecommon.NewVMRestoreOperatorBuilder().
+		WithClient(fakeclients.VMRestoreClient(client.HarvesterhciV1beta1().VirtualMachineRestores)).
+		WithVMBackupCache(fakeclients.VMBackupCache(client.HarvesterhciV1beta1().VirtualMachineBackups)).
+		WithVMCache(fakeclients.VirtualMachineCache(client.KubevirtV1().VirtualMachines)).
+		WithVMBackupOperator(vmbo).
+		Build()
+
+	re := &fakeRestoreEngine{errors: []error{engine.ErrRetryLater}}
+	vmrCtrl := &recordingVMRController{}
+	h := &RestoreHandler{
+		vmrController: vmrCtrl,
+		vmbo:          vmbo,
+		vmro:          vmro,
+		engines: map[harvesterv1.BackupType]engine.RestoreEngine{
+			harvesterv1.Backup: re,
+		},
+	}
+
+	// First reconcile initializes volume status and persists VolumesStatusInitialized=True.
+	_, err := h.RestoreOnChanged("", vmr)
+	require.NoError(t, err)
+	require.Equal(t, 1, updates)
+	require.Equal(t, 1, vmLookups)
+	require.Empty(t, re.calls, "first reconcile should stop after initializing volume status")
+	require.NotNil(t, persisted)
+	require.Len(t, persisted.Status.VolumeRestores, 1)
+	require.Nil(t, persisted.Status.DeletedVolumes)
+	require.True(t, vmro.IsVolumesStatusInitialized(persisted))
+
+	// Second reconcile must skip initialization and invoke the restore engine even with nil DeletedVolumes.
+	_, err = h.RestoreOnChanged("", persisted)
+	require.NoError(t, err)
+	require.Equal(t, []int{0}, re.calls, "second reconcile must advance to reconcileResources instead of looping")
+	require.Equal(t, 1, vmLookups, "second reconcile must not re-enter InitVolumesStatus")
+	require.Equal(t, 1, vmrCtrl.enqueued)
+	require.True(t, vmro.IsVolumesStatusInitialized(persisted))
+	require.Equal(t, 2, updates)
 }

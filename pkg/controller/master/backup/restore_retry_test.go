@@ -48,6 +48,7 @@ func TestRestoreSetupConflicts(t *testing.T) {
 			case "type":
 				delete(client.current.Annotations, restorecommon.BackupTypeAnnotation)
 			case "volumes":
+				client.current.Status.Conditions = nil
 				client.current.Status.VolumeRestores = nil
 				h.vmro.(*retryRestoreOperator).volumesErr = conflictError()
 			case "owner":

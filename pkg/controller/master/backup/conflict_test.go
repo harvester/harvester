@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -375,6 +376,10 @@ func retryRestoreFixture(backupType harvesterv1.BackupType) (*RestoreHandler, *f
 		Spec: harvesterv1.VirtualMachineRestoreSpec{NewVM: true},
 		Status: harvesterv1.VirtualMachineRestoreStatus{
 			Complete: new(false),
+			Conditions: []harvesterv1.Condition{{
+				Type:   harvesterv1.RestoreConditionVolumesStatusInitialized,
+				Status: corev1.ConditionTrue,
+			}},
 			VolumeRestores: []harvesterv1.VolumeRestore{{
 				VolumeName: "disk", VolumeSize: 100,
 			}},

@@ -331,7 +331,7 @@ func (h *RestoreHandler) runRestore(vmr *harvesterv1.VirtualMachineRestore) erro
 		return h.vmro.UpdateType(vmr, h.vmbo.GetType(vmb))
 	}
 
-	if h.vmro.IsMissingVolumes(vmr) {
+	if !h.vmro.IsVolumesStatusInitialized(vmr) {
 		return h.vmro.InitVolumesStatus(vmr, vmb)
 	}
 
