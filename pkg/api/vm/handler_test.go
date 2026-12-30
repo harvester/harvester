@@ -1921,3 +1921,75 @@ func TestCreateVMBackup(t *testing.T) {
 		})
 	}
 }
+
+func TestGetSSHKeysFromVMITemplateSpec(t *testing.T) {
+	tests := []struct {
+		name        string
+		spec        *kubevirtv1.VirtualMachineInstanceTemplateSpec
+		expected    []string
+		expectedErr bool
+	}{
+		{
+			name: "nil template spec",
+		},
+		{
+			name: "no annotations",
+			spec: &kubevirtv1.VirtualMachineInstanceTemplateSpec{},
+		},
+		{
+			name: "annotations without sshNames",
+			spec: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{"harvesterhci.io/imageId": "default/image"},
+				},
+			},
+		},
+		{
+			name: "empty sshNames",
+			spec: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{sshAnnotation: ""},
+				},
+			},
+		},
+		{
+			name: "empty sshNames list",
+			spec: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{sshAnnotation: "[]"},
+				},
+			},
+			expected: []string{},
+		},
+		{
+			name: "sshNames with keys",
+			spec: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{sshAnnotation: `["default/key1","default/key2"]`},
+				},
+			},
+			expected: []string{"default/key1", "default/key2"},
+		},
+		{
+			name: "invalid sshNames",
+			spec: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{sshAnnotation: "not-json"},
+				},
+			},
+			expectedErr: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sshKeys, err := getSSHKeysFromVMITemplateSpec(test.spec)
+			if test.expectedErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, test.expected, sshKeys)
+		})
+	}
+}
