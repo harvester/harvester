@@ -146,6 +146,7 @@ func Validation(clients *clients.Clients, options *config.Options, crdExists boo
 			clients.HarvesterFactory.Harvesterhci().V1beta1().VirtualMachineBackup().Cache(),
 			clients.KubevirtFactory.Kubevirt().V1().VirtualMachine().Cache(),
 			clients.CdiFactory.Cdi().V1beta1().DataVolume().Cache(),
+			clients.LonghornFactory.Longhorn().V1beta2().BackingImage().Cache(),
 			clients.K8s.AuthorizationV1().SubjectAccessReviews(),
 			vmio),
 		upgrade.NewValidator(

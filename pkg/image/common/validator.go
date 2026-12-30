@@ -15,6 +15,7 @@ import (
 
 	"github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	ctlharvesterv1 "github.com/harvester/harvester/pkg/generated/controllers/harvesterhci.io/v1beta1"
+	ctllhv1 "github.com/harvester/harvester/pkg/generated/controllers/longhorn.io/v1beta2"
 	"github.com/harvester/harvester/pkg/util"
 	werror "github.com/harvester/harvester/pkg/webhook/error"
 	"github.com/harvester/harvester/pkg/webhook/indexeres"
@@ -45,7 +46,7 @@ type VMIValidator interface {
 
 	VMTemplateVersionOccupation(vmi *v1beta1.VirtualMachineImage) error
 	VMBackupOccupation(vmi *v1beta1.VirtualMachineImage) error
-	CheckSCExists(vmi *v1beta1.VirtualMachineImage) error
+	CheckBackingImageName(vmi *v1beta1.VirtualMachineImage) error
 }
 
 type vmiValidator struct {
@@ -56,6 +57,7 @@ type vmiValidator struct {
 	pvcCache               ctlcorev1.PersistentVolumeClaimCache
 	vmTemplateVersionCache ctlharvesterv1.VirtualMachineTemplateVersionCache
 	vmBackupCache          ctlharvesterv1.VirtualMachineBackupCache
+	biCache                ctllhv1.BackingImageCache
 }
 
 func GetVMIValidator(vmiCache ctlharvesterv1.VirtualMachineImageCache,
@@ -64,6 +66,7 @@ func GetVMIValidator(vmiCache ctlharvesterv1.VirtualMachineImageCache,
 	pvcCache ctlcorev1.PersistentVolumeClaimCache,
 	vmTemplateVersionCache ctlharvesterv1.VirtualMachineTemplateVersionCache,
 	vmBackupCache ctlharvesterv1.VirtualMachineBackupCache,
+	biCache ctllhv1.BackingImageCache,
 	sar authorizationv1client.SubjectAccessReviewInterface) VMIValidator {
 	vmiv := &vmiValidator{
 		vmiCache:               vmiCache,
@@ -73,6 +76,7 @@ func GetVMIValidator(vmiCache ctlharvesterv1.VirtualMachineImageCache,
 		pvcCache:               pvcCache,
 		vmTemplateVersionCache: vmTemplateVersionCache,
 		vmBackupCache:          vmBackupCache,
+		biCache:                biCache,
 	}
 	vmiv.podCache.AddIndexer(util.IndexPodByPVC, util.IndexPodByPVCFunc)
 	vmiv.vmiCache.AddIndexer(util.IndexVMIByBackingImageName, util.IndexVMIByBackingImageNameFunc)
@@ -329,18 +333,33 @@ func (v *vmiValidator) SCConsistency(oldVMI, newVMI *v1beta1.VirtualMachineImage
 	return nil
 }
 
-// CheckSCExists checks if StorageClass referenced by the VirtualMachineImage is
-// * referred another VirtualMachineImage object
-// * already exists as a storageclass
-// this is needed as a VMImage object may have been submitted and longhorn is yet to process
-// this helps avoid unexpected behaviour when a storageclass may be pointing to an incorrect VirtualMachineImage.
-func (v *vmiValidator) CheckSCExists(vmi *v1beta1.VirtualMachineImage) error {
+// CheckBackingImageName checks that spec.backingImageName is not in use yet. The
+// name is used for both the backing image and the storage class, so it must not be
+//   - the spec.backingImageName of another VirtualMachineImage, whose backing image
+//     and storage class may not have been created yet
+//   - the name of a backing image of another VirtualMachineImage
+//   - the name of an existing storage class
+func (v *vmiValidator) CheckBackingImageName(vmi *v1beta1.VirtualMachineImage) error {
+	if vmi.Spec.BackingImageName == "" {
+		return nil
+	}
+
 	vmiObjs, err := v.vmiCache.GetByIndex(util.IndexVMIByBackingImageName, vmi.Spec.BackingImageName)
 	if err != nil {
 		return err
 	}
 	if len(vmiObjs) > 0 {
-		return werror.NewInvalidError(fmt.Sprintf("storageClassName is already referred by another VirtualMachineImage: %v", vmiObjs[0].Name), "spec.targetStorageClassName")
+		return werror.NewInvalidError(fmt.Sprintf("storageClassName is already referred by another VirtualMachineImage: %v", vmiObjs[0].Name), "spec.backingImageName")
+	}
+
+	// VirtualMachineImages without spec.backingImageName are not in the index
+	// above, so look for the backing image itself.
+	bi, err := v.biCache.Get(util.LonghornSystemNamespaceName, vmi.Spec.BackingImageName)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err == nil && !util.IsBackingImageOwnedBy(bi, vmi) {
+		return werror.NewInvalidError(fmt.Sprintf("backing image %q already exists and does not belong to this image, please choose a different backingImageName", vmi.Spec.BackingImageName), "spec.backingImageName")
 	}
 
 	// check if StorageClass referred to by BackingImageName already exists
@@ -355,5 +374,5 @@ func (v *vmiValidator) CheckSCExists(vmi *v1beta1.VirtualMachineImage) error {
 		return err
 	}
 
-	return werror.NewInvalidError(fmt.Sprintf("storageClassName already exists: %v", vmi.Spec.BackingImageName), "spec.targetStorageClassName")
+	return werror.NewInvalidError(fmt.Sprintf("storageClassName already exists: %v", vmi.Spec.BackingImageName), "spec.backingImageName")
 }

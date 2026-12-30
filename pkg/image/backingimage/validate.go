@@ -30,7 +30,7 @@ func (biv *Validator) Create(request *types.Request, vmi *harvesterv1.VirtualMac
 	}
 
 	// ensure backingImage is not already in use if one is provided
-	if err := biv.vmiv.CheckSCExists(vmi); err != nil {
+	if err := biv.vmiv.CheckBackingImageName(vmi); err != nil {
 		return err
 	}
 

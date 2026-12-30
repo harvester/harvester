@@ -140,12 +140,18 @@ func TestGetBackingImageRestoreUsesURLName(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      legacyBackingImage,
 				Namespace: util.LonghornSystemNamespaceName,
+				Annotations: map[string]string{
+					util.AnnotationImageID: "default/image-zxhcn",
+				},
 			},
 		},
 		&lhv1beta2.BackingImage{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      restoredBackingImage,
 				Namespace: util.LonghornSystemNamespaceName,
+				Annotations: map[string]string{
+					util.AnnotationImageID: "default/image-zxhcn",
+				},
 			},
 		},
 	)
@@ -175,6 +181,9 @@ func TestGetBackingImageNameRestoreUsesExistingLegacyName(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      legacyBackingImage,
 				Namespace: util.LonghornSystemNamespaceName,
+				Annotations: map[string]string{
+					util.AnnotationImageID: "default/image-zxhcn",
+				},
 			},
 		},
 	)
@@ -187,6 +196,86 @@ func TestGetBackingImageNameRestoreUsesExistingLegacyName(t *testing.T) {
 	bi, err := util.GetBackingImage(cache, vmi)
 	require.NoError(t, err)
 	require.Equal(t, legacyBackingImage, bi.Name)
+}
+
+func TestGetBackingImageOwnership(t *testing.T) {
+	const otherBI = "vmi-06791a48-8d0d-4895-999b-28296f0e1c10"
+
+	newBI := func(name, imageID string) *lhv1beta2.BackingImage {
+		return &lhv1beta2.BackingImage{ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Namespace:   util.LonghornSystemNamespaceName,
+			Annotations: map[string]string{util.AnnotationImageID: imageID},
+		}}
+	}
+	newVMI := func(namespace, name string, spec harvesterv1.VirtualMachineImageSpec) *harvesterv1.VirtualMachineImage {
+		return &harvesterv1.VirtualMachineImage{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, UID: "faec4fac-4330-46c7-b6fb-314288a012cd"},
+			Spec:       spec,
+		}
+	}
+	download := harvesterv1.VirtualMachineImageSpec{SourceType: harvesterv1.VirtualMachineImageSourceTypeDownload}
+
+	tests := []struct {
+		name         string
+		vmi          *harvesterv1.VirtualMachineImage
+		bi           *lhv1beta2.BackingImage
+		expectedName string
+		notOwned     bool
+	}{
+		{
+			name: "spec.backingImageName of another image",
+			vmi: newVMI("default", "image", harvesterv1.VirtualMachineImageSpec{
+				SourceType:       harvesterv1.VirtualMachineImageSourceTypeDownload,
+				BackingImageName: otherBI,
+			}),
+			bi:       newBI(otherBI, "default/other"),
+			notOwned: true,
+		},
+		{
+			name: "restore url naming the backing image of another image",
+			vmi: newVMI("default", "image", harvesterv1.VirtualMachineImageSpec{
+				SourceType: harvesterv1.VirtualMachineImageSourceTypeRestore,
+				URL:        "s3://bucket@region/?backingImage=" + otherBI,
+			}),
+			bi:       newBI(otherBI, "default/other"),
+			notOwned: true,
+		},
+		{
+			name:         "legacy name colliding with another image is skipped",
+			vmi:          newVMI("vmi", "06791a48-8d0d-4895-999b-28296f0e1c10", download),
+			bi:           newBI(otherBI, "default/other"),
+			expectedName: "vmi-faec4fac-4330-46c7-b6fb-314288a012cd",
+		},
+		{
+			name: "backing image without owner",
+			vmi: newVMI("default", "image", harvesterv1.VirtualMachineImageSpec{
+				SourceType:       harvesterv1.VirtualMachineImageSourceTypeDownload,
+				BackingImageName: "unowned",
+			}),
+			bi:       newBI("unowned", ""),
+			notOwned: true,
+		},
+		{
+			name:         "own legacy backing image",
+			vmi:          newVMI("default", "image-abc", download),
+			bi:           newBI("default-image-abc", "default/image-abc"),
+			expectedName: "default-image-abc",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cs := fakegenerated.NewSimpleClientset(tt.bi)
+			name, err := util.GetBackingImageName(fakeclients.BackingImageCache(cs.LonghornV1beta2().BackingImages), tt.vmi)
+			if tt.notOwned {
+				require.ErrorIs(t, err, util.ErrNotOwned)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.expectedName, name)
+		})
+	}
 }
 
 func TestGetImageMinimumSizeQuantity(t *testing.T) {
