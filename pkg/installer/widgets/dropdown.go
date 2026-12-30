@@ -9,10 +9,8 @@ type DropDown struct {
 	Select   *Select
 	ViewName string
 	InputLen int
-	// InputPadding adds visual separation between the label and selector.
-	InputPadding int
-	Value        string
-	Text         string
+	Value    string
+	Text     string
 	// OnSelect updates state after a dropdown option is chosen without advancing the page.
 	OnSelect func() error
 
@@ -162,7 +160,7 @@ func (d *DropDown) inputOffset() int {
 	if len(d.Content) > offset {
 		offset = len(d.Content) + 1
 	}
-	return offset + d.InputPadding
+	return offset
 }
 
 func (d *DropDown) Close() error {
